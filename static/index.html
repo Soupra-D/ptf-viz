@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Folio · Portfolio dashboard</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">F</div>
+        <div class="brand-text">
+          <strong>Folio</strong>
+          <span>Portfolio lab</span>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Main">
+        <a href="#overview" class="nav-item" data-view="overview">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6v-9h-6v9Zm0-16v5h6V4h-6Z"/></svg>
+          <span>Overview</span>
+        </a>
+        <a href="#compare" class="nav-item" data-view="compare">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9m7 10V5m7 14v-7M3 21h18M3 7l5-4 5 5 5-6 3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Compare</span>
+        </a>
+        <a href="#holdings" class="nav-item" data-view="holdings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v4H3V6Zm0 8h18v4H3v-4Zm3-6h.01M6 14h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <span>Holdings</span>
+        </a>
+        <a href="#activity" class="nav-item" data-view="activity">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <span>Activity</span>
+        </a>
+        <a href="#import" class="nav-item" data-view="import">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Import</span>
+        </a>
+        <a href="#settings" class="nav-item" data-view="settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm8-3 2-1-2-1-.5-1.5-1.5-.5-1-2-1 2-1.5.5-.5 1.5-2 1 2 1 .5 1.5 1.5.5 1 2 1-2 1.5-.5.5-1.5 2-1-2-1Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+          <span>Settings</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="refresh-box" id="refreshBox">
+          <div class="refresh-dot"></div>
+          <div>
+            <strong id="refreshTitle">Market data</strong>
+            <span id="refreshText">Not loaded</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="viewTitle">Overview</h1>
+          <p id="viewSubtitle">Your portfolio at a glance</p>
+        </div>
+        <div class="top-actions">
+          <span class="pill" id="modePill" title="Valuation mode">EUR</span>
+          <button class="btn ghost" id="refreshBtn" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Refresh prices
+          </button>
+        </div>
+      </header>
+
+      <div id="globalBanner"></div>
+
+      <!-- Overview -->
+      <section id="view-overview" class="view" data-view="overview">
+        <div id="overviewEmpty" class="empty-state" hidden>
+          <div class="empty-icon">F</div>
+          <h2>Start building your portfolio view</h2>
+          <p>Import your Trade Republic CSV export (the schema is already supported) or load a demo portfolio to explore the dashboard.</p>
+          <div class="empty-actions">
+            <a class="btn primary" href="#import">Import CSV</a>
+            <button class="btn ghost" id="emptyDemoBtn" type="button">Load demo data</button>
+          </div>
+        </div>
+
+        <div id="overviewContent" hidden>
+          <div class="hero card" id="hero"></div>
+          <div class="kpi-grid" id="kpis"></div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Performance by period</h2>
+                <p class="muted">Time-weighted return, net of the effect of deposits and withdrawals.</p>
+              </div>
+            </div>
+            <div class="period-grid" id="periodGrid"></div>
+          </div>
+
+          <div class="bucket-grid" id="bucketCards"></div>
+
+          <div class="two-col">
+            <div class="card chart-card">
+              <div class="card-head">
+                <div>
+                  <h2>Portfolio growth</h2>
+                  <p class="muted">Indexed to 100 at the start of the selected window.</p>
+                </div>
+                <div class="seg" id="perfTabs">
+                  <button type="button" data-period="1M">1M</button>
+                  <button type="button" data-period="6M">6M</button>
+                  <button type="button" data-period="1Y" class="active">1Y</button>
+                  <button type="button" data-period="5Y">5Y</button>
+                  <button type="button" data-period="ALL">All</button>
+                </div>
+              </div>
+              <div class="chart-wrap"><canvas id="perfChart"></canvas></div>
+            </div>
+            <div class="card chart-card">
+              <div class="card-head">
+                <div>
+                  <h2>Allocation</h2>
+                  <p class="muted">By account (CTO, PEA, BTC).</p>
+                </div>
+              </div>
+              <div class="chart-wrap donut-wrap"><canvas id="allocChart"></canvas></div>
+              <div class="legend" id="allocLegend"></div>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div class="card chart-card">
+              <div class="card-head">
+                <div>
+                  <h2>Annual returns</h2>
+                  <p class="muted">October–September and January–December returns, plotted by starting year. Hover for dates; partial periods show the return to date.</p>
+                </div>
+              </div>
+              <div class="chart-wrap"><canvas id="annualChart"></canvas></div>
+              <p class="muted">Average return · complete 12-month periods only</p>
+              <div class="table-wrap">
+                <table class="data" aria-label="Average annual returns">
+                  <thead><tr><th>Period</th><th>Last 5 years</th><th>Last 10 years</th><th><label>Last <input id="meanYears" type="number" min="1" step="1" value="3"> years</label></th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">October–September</th><td id="octMean5"></td><td id="octMean10"></td><td id="octMeanCustom"></td></tr>
+                    <tr><th scope="row">January–December</th><td id="mean5"></td><td id="mean10"></td><td id="meanCustom"></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Top holdings</h2>
+                  <p class="muted">By market value.</p>
+                </div>
+                <a href="#holdings" class="link">View all →</a>
+              </div>
+              <div class="table-wrap" id="overviewHoldings"></div>
+            </div>
+          </div>
+
+          <div id="overviewWarnings"></div>
+        </div>
+      </section>
+
+      <!-- Compare -->
+      <section id="view-compare" class="view" data-view="compare" hidden>
+        <div class="card compare-bar">
+          <div class="card-head">
+            <div>
+              <h2>Compare with an index or ETF</h2>
+              <p class="muted">Paste a Google Finance ticker (e.g. <code>CW8:EPA</code>, <code>AAPL:NASDAQ</code>), a Yahoo symbol (<code>^GSPC</code>), or a name to search.</p>
+            </div>
+          </div>
+          <form class="compare-form" id="compareForm">
+            <div class="input-wrap">
+              <span class="input-icon">⌕</span>
+              <input id="tickerInput" type="text" placeholder="CW8:EPA, ^GSPC, SPY, AAPL:NASDAQ…" autocomplete="off" spellcheck="false" list="tickerList">
+              <datalist id="tickerList"></datalist>
+            </div>
+            <button class="btn primary" type="submit" id="compareBtn">Compare</button>
+          </form>
+          <div class="chips" id="presetChips"></div>
+          <div class="seg" id="comparePeriods">
+            <button type="button" data-period="1M">1M</button>
+            <button type="button" data-period="6M">6M</button>
+            <button type="button" data-period="YTD">YTD</button>
+            <button type="button" data-period="1Y" class="active">1Y</button>
+            <button type="button" data-period="5Y">5Y</button>
+            <button type="button" data-period="ALL">All</button>
+          </div>
+          <div id="tickerInfo"></div>
+        </div>
+
+        <div id="compareEmpty" class="empty-state compact">
+          <div class="empty-icon">⇄</div>
+          <h2>Pick a benchmark</h2>
+          <p>Search by Google Finance ticker, ETF name or index. Both series are converted to EUR and indexed to 100 at the start of the window.</p>
+        </div>
+
+        <div id="compareContent" hidden>
+          <div id="benchmarkHeader"></div>
+          <div class="kpi-grid four" id="compareCards"></div>
+          <div class="card chart-card">
+            <div class="card-head">
+              <div>
+                <h2>Portfolio vs benchmark</h2>
+                <p class="muted" id="compareChartSub">Both indexed to 100 at the start of the window.</p>
+              </div>
+            </div>
+            <div class="chart-wrap tall"><canvas id="compareChart"></canvas></div>
+          </div>
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head"><div><h2>Returns by period</h2><p class="muted">Same window for both series.</p></div></div>
+              <div class="table-wrap" id="comparePeriodTable"></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><div><h2>Risk &amp; relative metrics</h2><p class="muted">Based on daily returns over the selected window.</p></div></div>
+              <div class="table-wrap" id="compareRiskTable"></div>
+            </div>
+          </div>
+          <div class="card chart-card">
+            <div class="card-head"><div><h2>Annual returns vs benchmark</h2><p class="muted">Calendar-year performance, both in EUR.</p></div></div>
+            <div class="chart-wrap"><canvas id="compareAnnualChart"></canvas></div>
+          </div>
+          <div id="compareWarnings"></div>
+        </div>
+      </section>
+
+      <!-- Holdings -->
+      <section id="view-holdings" class="view" data-view="holdings" hidden>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Holdings</h2>
+              <p class="muted">Positions reconstructed from your transactions and the latest market prices.</p>
+            </div>
+            <div class="holdings-tools">
+              <input id="holdingsSearch" class="search-input" type="search" placeholder="Search asset, symbol…" aria-label="Search holdings">
+              <div class="seg" id="holdingsFilter">
+                <button type="button" data-bucket="ALL" class="active">All</button>
+                <button type="button" data-bucket="CTO">CTO</button>
+                <button type="button" data-bucket="PEA">PEA</button>
+                <button type="button" data-bucket="BTC">BTC</button>
+              </div>
+            </div>
+          </div>
+          <div id="holdingsSummary" class="summary-strip"></div>
+          <div id="holdingsWarnings"></div>
+          <details class="column-picker"><summary>Reorder columns</summary><div id="columnOrder"></div></details>
+          <div class="table-wrap" id="holdingsTable"></div>
+        </div>
+      </section>
+
+      <!-- Activity -->
+      <section id="view-activity" class="view" data-view="activity" hidden>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Transactions</h2>
+              <p class="muted">Every imported row, newest first.</p>
+            </div>
+            <a class="btn ghost" href="/api/export.csv">Export CSV</a>
+          </div>
+          <div id="txSummary" class="summary-strip"></div>
+          <div class="filters">
+            <select id="txAccount"><option value="">All accounts</option></select>
+            <select id="txType"><option value="">All types</option></select>
+            <input id="txSearch" type="search" placeholder="Search name, ISIN, description…">
+            <button class="btn ghost" id="txReset" type="button">Reset</button>
+          </div>
+          <div class="table-wrap" id="txTable"></div>
+          <div class="pager" id="txPager"></div>
+        </div>
+      </section>
+
+      <!-- Import -->
+      <section id="view-import" class="view" data-view="import" hidden>
+        <div class="two-col import-grid">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Import transactions</h2>
+                <p class="muted">Upload the CSV matching the Trade Republic schema. Re-importing the same file is safe: duplicates are detected.</p>
+              </div>
+            </div>
+            <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose a CSV file">
+              <div class="drop-icon">↑</div>
+              <strong>Drop your CSV here</strong>
+              <span>or click to browse · commas or semicolons accepted</span>
+              <input type="file" id="fileInput" accept=".csv,text/csv,text/plain" hidden>
+            </div>
+            <div class="or-row"><span>or paste CSV text</span></div>
+            <textarea id="csvText" class="csv-text" placeholder="datetime,date,account_type,category,type,…" spellcheck="false"></textarea>
+            <div class="import-options">
+              <label class="check"><input type="checkbox" id="replaceCheck"> <span>Replace all existing data instead of appending</span></label>
+              <div class="row-actions">
+                <button class="btn ghost" id="previewBtn" type="button">Check import</button>
+                <button class="btn primary" id="importBtn" type="button" disabled>Import</button>
+              </div>
+            </div>
+            <div class="demo-row">
+              <span class="muted">No CSV yet?</span>
+              <button class="btn ghost" id="demoBtn" type="button">Load demo portfolio</button>
+            </div>
+          </div>
+
+          <div class="card" id="importReportCard">
+            <div class="card-head">
+              <div>
+                <h2>Import report</h2>
+                <p class="muted" id="importReportSub">Check a file to preview duplicates and errors before importing.</p>
+              </div>
+            </div>
+            <div id="importReport" class="report-body">
+              <div class="placeholder">No file checked yet.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Import history</h2>
+              <p class="muted">Past imports and how many rows were new each time.</p>
+            </div>
+          </div>
+          <div class="table-wrap" id="importHistory"></div>
+        </div>
+      </section>
+
+      <!-- Settings -->
+      <section id="view-settings" class="view" data-view="settings" hidden>
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Valuation &amp; benchmarks</h2>
+                <p class="muted">These settings affect how returns are computed.</p>
+              </div>
+            </div>
+            <form id="settingsForm" class="form-grid">
+              <label>
+                <span>Cash in valuation</span>
+                <select id="setIncludeCash">
+                  <option value="auto">Auto (detect from deposits)</option>
+                  <option value="on">Include cash</option>
+                  <option value="off">Holdings only</option>
+                </select>
+                <small>Holdings-only ignores deposits and values only securities plus income.</small>
+              </label>
+              <label>
+                <span>Default benchmark</span>
+                <input id="setBenchmark" type="text" placeholder="CW8.PA or CW8:EPA" spellcheck="false">
+                <small>Pre-filled in the Compare view.</small>
+              </label>
+              <label>
+                <span>Risk-free rate (% per year)</span>
+                <input id="setRiskFree" type="number" step="0.1" min="-10" max="20" placeholder="0">
+                <small>Used for Sharpe and information ratio.</small>
+              </label>
+              <div class="row-actions">
+                <button class="btn primary" type="submit">Save settings</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Market data</h2>
+                <p class="muted">Prices come from Yahoo Finance; FX rates from the ECB (via Frankfurter).</p>
+              </div>
+            </div>
+            <div id="marketDataInfo" class="info-list"></div>
+            <div class="row-actions wrap">
+              <button class="btn primary" id="settingsRefreshBtn" type="button">Refresh prices now</button>
+              <a class="btn ghost" href="/api/export.csv">Export transactions CSV</a>
+              <button class="btn danger" id="deleteDataBtn" type="button">Delete all data</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Instrument mapping</h2>
+              <p class="muted">Each ISIN is matched to a Yahoo Finance symbol. Override a mapping if a price looks wrong, then refresh.</p>
+            </div>
+          </div>
+          <div class="table-wrap" id="instrumentsTable"></div>
+        </div>
+
+        <div class="card note-card">
+          <h2>How the numbers are computed</h2>
+          <ul class="notes">
+            <li><strong>Performance</strong> is a daily time-weighted return (TWR): external deposits and withdrawals are removed, so the result is comparable with an index or ETF.</li>
+            <li><strong>CTO, PEA and BTC</strong> are separate sub-portfolios. CTO is the <code>DEFAULT</code> account excluding BTC; PEA is the <code>PEA</code> account; BTC is the crypto holdings. Cash belongs to the account that holds it.</li>
+            <li><strong>Annualised return</strong> (CAGR) is the constant yearly rate that would have produced the all-time TWR over the same number of days.</li>
+            <li><strong>Cost basis</strong> uses the average-cost method in EUR, including fees and taxes as recorded on each transaction.</li>
+            <li><strong>Deduplication</strong>: rows are unique by <code>transaction_id</code>; rows without one are hashed on all economic fields. Identical rows already in the database are skipped and reported.</li>
+            <li><strong>Benchmarks</strong> use adjusted close (dividends reinvested) converted to EUR with ECB rates, so a US index is compared in euro terms.</li>
+            <li>This tool is for personal analysis only and is not investment advice.</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/vendor/chart.umd.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

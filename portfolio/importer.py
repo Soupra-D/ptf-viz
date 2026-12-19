@@ -1,0 +1,444 @@
+"""CSV import, validation and duplicate detection.
+
+The input is the Trade Republic transaction-history export described by
+``schema.txt``.  The parser is deliberately tolerant: it detects the delimiter,
+skips optional preamble lines, accepts several date/number formats and keeps
+unknown columns out of the way.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+from . import db
+
+
+# Types whose amount is always a cash outflow / inflow.  The CSV normally
+# carries a sign, but some exporters are inconsistent, so we normalise the
+# direction for these.  ``IPO_SUBSCRIPTION`` deliberately keeps the CSV sign:
+# Trade Republic writes the initial prepayment as a negative amount and a
+# partial reimbursement as a positive amount.
+OUTFLOW_TYPES = {
+    "BUY",
+    "CARD_ORDERING_FEE", "TRANSFER_OUT", "TRANSFER_INSTANT_OUTBOUND",
+    # Despite the name, these are Sepa direct debits paid out of the cash
+    # account (e.g. taxes and insurance) and are negative in the export.
+    "TRANSFER_DIRECT_DEBIT_INBOUND",
+}
+INFLOW_TYPES = {
+    "SELL", "INTEREST_PAYMENT", "CUSTOMER_INPAYMENT",
+    "CUSTOMER_INBOUND", "REFERRAL", "BENEFITS_SAVEBACK",
+    "TRANSFER_IN", "TRANSFER_INSTANT_INBOUND", "TRANSFER_INBOUND",
+    "TAX_OPTIMIZATION",
+}
+# External money entering/leaving the portfolio (as opposed to trades).
+EXTERNAL_IN_TYPES = {
+    "CUSTOMER_INPAYMENT", "CUSTOMER_INBOUND", "TRANSFER_IN",
+    "TRANSFER_INSTANT_INBOUND", "TRANSFER_INBOUND",
+    "REFERRAL", "BENEFITS_SAVEBACK",
+}
+EXTERNAL_OUT_TYPES = {
+    "TRANSFER_OUT", "TRANSFER_INSTANT_OUTBOUND",
+    "TRANSFER_DIRECT_DEBIT_INBOUND",
+    "CARD_TRANSACTION", "CARD_TRANSACTION_INTERNATIONAL",
+}
+IN_KIND_TYPES = {"STOCKPERK", "FREE_RECEIPT", "FREE_DELIVERY"}
+TRADE_TYPES = {"BUY", "SELL", "IPO_SUBSCRIPTION"}
+CORPORATE_TYPES = {"SPLIT", "MERGER"}
+
+HEADER_ALIASES = {
+    "transaction_type": "type",
+    "fees": "fee",
+    "taxes": "tax",
+    "isin": "symbol",
+    "ticker": "symbol",
+    "security": "name",
+    "account": "account_type",
+    "value": "amount",
+    "net_amount": "amount",
+    "gross_amount": "amount",
+    "trade_date": "date",
+    "timestamp": "datetime",
+    "time": "datetime",
+}
+
+
+def norm_header(value: str) -> str:
+    value = (value or "").strip().lower().lstrip("\ufeff")
+    value = re.sub(r"[^a-z0-9]+", "_", value).strip("_")
+    return HEADER_ALIASES.get(value, value)
+
+
+def parse_number(value: Any) -> float | None:
+    """Parse a number written as ``1,234.56``, ``1.234,56``, ``(12.5)``..."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).strip()
+    if not s or s.lower() in {"nan", "none", "null", "-", "--"}:
+        return None
+    negative = s.startswith("(") and s.endswith(")")
+    s = s.strip("()")
+    s = re.sub(r"[^\d,.\-+]", "", s)
+    if s in {"", "-", "+"}:
+        return None
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        parts = s.split(",")
+        if len(parts) == 2 and len(parts[1]) == 3 and len(parts[0]) <= 3:
+            s = s.replace(",", "")
+        else:
+            s = s.replace(",", ".")
+    try:
+        number = float(s)
+    except ValueError:
+        return None
+    return -number if negative else number
+
+
+def parse_date_value(date_value: Any, datetime_value: Any = None) -> tuple[str, str]:
+    candidates = []
+    if datetime_value:
+        candidates.append(str(datetime_value).strip())
+    if date_value:
+        candidates.append(str(date_value).strip())
+    dt: datetime | None = None
+    for raw in candidates:
+        if not raw:
+            continue
+        iso = raw.replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(iso)
+            break
+        except ValueError:
+            pass
+        for fmt in (
+            "%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d",
+            "%d-%m-%Y", "%m/%d/%Y", "%Y-%m-%d %H:%M:%S",
+            "%d.%m.%Y %H:%M:%S", "%d/%m/%Y %H:%M:%S",
+        ):
+            try:
+                dt = datetime.strptime(raw[:19], fmt)
+                break
+            except ValueError:
+                continue
+        if dt:
+            break
+    if dt is None:
+        raise ValueError(f"unrecognised date: {date_value!r} / {datetime_value!r}")
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc)
+    return dt.date().isoformat(), dt.replace(tzinfo=None).isoformat(sep=" ")
+
+
+def _upper(value: Any) -> str:
+    return str(value or "").strip().upper().replace(" ", "_").replace("-", "_")
+
+
+def _price_eur(price: float, original_currency: str, fx_rate: float | None, currency: str) -> float:
+    if original_currency and original_currency != "EUR" and fx_rate:
+        return price / fx_rate
+    if currency and currency != "EUR" and fx_rate:
+        return price / fx_rate
+    return price
+
+
+def _canonical_row(row: dict) -> str:
+    keys = [
+        "datetime", "date", "account_type", "category", "type", "asset_class",
+        "name", "symbol", "shares", "price", "amount", "fee", "tax", "currency",
+        "original_amount", "original_currency", "fx_rate", "description",
+        "transaction_id", "counterparty_name", "counterparty_iban",
+        "payment_reference", "mcc_code",
+    ]
+    payload = {k: row.get(k) for k in keys}
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _find_header(text: str) -> tuple[int, str]:
+    lines = text.splitlines()
+    for index, line in enumerate(lines[:60]):
+        low = line.lower()
+        if ("date" in low or "datetime" in low) and ("type" in low or "amount" in low):
+            counts = {d: line.count(d) for d in (",", ";", "\t", "|")}
+            delimiter = max(counts, key=counts.get)
+            if counts[delimiter] > 0:
+                return index, delimiter
+    raise ValueError(
+        "Could not find the CSV header. Expected columns such as date, type, "
+        "symbol, shares, amount."
+    )
+
+
+def parse_csv(text: str) -> tuple[list[dict], list[dict], dict]:
+    """Parse a CSV export into normalised transaction rows.
+
+    Returns ``(rows, errors, meta)``.  Errors are per-line and do not stop the
+    import; valid rows are still usable.
+    """
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    header_index, delimiter = _find_header(text)
+    lines = text.splitlines()[header_index:]
+    reader = csv.reader(lines, delimiter=delimiter)
+    try:
+        raw_header = next(reader)
+    except StopIteration as exc:  # pragma: no cover - guarded by _find_header
+        raise ValueError("Empty CSV") from exc
+    headers = [norm_header(h) for h in raw_header]
+
+    rows: list[dict] = []
+    errors: list[dict] = []
+    for line_no, values in enumerate(reader, start=header_index + 2):
+        if not values or not any(str(v).strip() for v in values):
+            continue
+        raw = {headers[i]: values[i] for i in range(min(len(headers), len(values))) if headers[i]}
+        try:
+            row = normalise_row(raw)
+        except Exception as exc:  # noqa: BLE001 - report per-row errors
+            errors.append({"row": line_no, "error": str(exc), "raw": raw})
+            continue
+        rows.append(row)
+
+    meta = {
+        "delimiter": delimiter,
+        "header_row": header_index + 1,
+        "headers": headers,
+    }
+    return rows, errors, meta
+
+
+def normalise_row(raw: dict) -> dict:
+    tx_type = _upper(raw.get("type"))
+    if not tx_type:
+        raise ValueError("missing type")
+    account_type = _upper(raw.get("account_type")) or "DEFAULT"
+    category = _upper(raw.get("category"))
+    asset_class = _upper(raw.get("asset_class"))
+    name = str(raw.get("name") or "").strip()
+    symbol = str(raw.get("symbol") or "").strip().upper()
+    currency = _upper(raw.get("currency")) or "EUR"
+    original_currency = _upper(raw.get("original_currency"))
+    description = str(raw.get("description") or "").strip()
+    transaction_id = str(raw.get("transaction_id") or "").strip()
+
+    date, dt = parse_date_value(raw.get("date"), raw.get("datetime"))
+
+    shares = parse_number(raw.get("shares")) or 0.0
+    if tx_type != "MERGER":
+        shares = abs(shares)
+    price = parse_number(raw.get("price")) or 0.0
+    amount = parse_number(raw.get("amount")) or 0.0
+    fee = parse_number(raw.get("fee")) or 0.0
+    tax = parse_number(raw.get("tax")) or 0.0
+    original_amount = parse_number(raw.get("original_amount")) or 0.0
+    fx_rate = parse_number(raw.get("fx_rate"))
+    mcc_code = parse_number(raw.get("mcc_code"))
+
+    price_eur = _price_eur(price, original_currency, fx_rate, currency)
+
+    # Derive the cash amount when an exporter leaves it empty.
+    if amount == 0 and shares and price:
+        gross = shares * price_eur
+        if tx_type in OUTFLOW_TYPES or tx_type == "IPO_SUBSCRIPTION":
+            amount = -gross
+        elif tx_type in INFLOW_TYPES:
+            amount = gross
+
+    # Normalise the direction of cash amounts.  IPO subscriptions keep their
+    # signed amount so reimbursements remain inflows.
+    if tx_type in OUTFLOW_TYPES:
+        amount = -abs(amount)
+    elif tx_type in INFLOW_TYPES:
+        amount = abs(amount)
+
+    # Fees are costs; taxes on trades/dividends are withholding.
+    fee = -abs(fee)
+    if tx_type == "DIVIDEND" and amount < 0:
+        tax = abs(tax)  # reversal also returns withholding
+    elif tx_type in {"BUY", "SELL", "DIVIDEND", "INTEREST_PAYMENT", "IPO_SUBSCRIPTION"}:
+        tax = -abs(tax)
+
+    if tx_type in CORPORATE_TYPES:
+        amount, fee, tax = 0.0, 0.0, 0.0
+
+    cash_flow = amount + fee + tax
+
+    # External flows: deposits, withdrawals, transfers and in-kind deliveries.
+    external_flow = 0.0
+    if tx_type in EXTERNAL_IN_TYPES or tx_type in EXTERNAL_OUT_TYPES:
+        external_flow = cash_flow
+    elif tx_type == "GIFT":
+        if shares > 0:
+            external_flow = abs(amount) if amount else shares * price_eur
+        else:
+            external_flow = cash_flow
+    elif tx_type in IN_KIND_TYPES and shares > 0:
+        external_flow = abs(amount) if amount else shares * price_eur
+
+    row = {
+        "datetime": dt,
+        "date": date,
+        "account_type": account_type,
+        "category": category,
+        "type": tx_type,
+        "asset_class": asset_class,
+        "name": name,
+        "symbol": symbol,
+        "shares": shares,
+        "price": price,
+        "amount": amount,
+        "fee": fee,
+        "tax": tax,
+        "currency": currency,
+        "original_amount": original_amount,
+        "original_currency": original_currency,
+        "fx_rate": fx_rate,
+        "description": description,
+        "transaction_id": transaction_id,
+        "counterparty_name": str(raw.get("counterparty_name") or "").strip(),
+        "counterparty_iban": str(raw.get("counterparty_iban") or "").strip(),
+        "payment_reference": str(raw.get("payment_reference") or "").strip(),
+        "mcc_code": mcc_code,
+        "cash_flow": cash_flow,
+        "external_flow": external_flow,
+    }
+    row_hash = hashlib.sha256(_canonical_row(row).encode("utf-8")).hexdigest()
+    row["row_hash"] = row_hash
+    row["dedup_key"] = f"tid:{transaction_id}" if transaction_id else f"row:{row_hash}"
+    return row
+
+
+def _report_shell(rows: list[dict], errors: list[dict], meta: dict) -> dict:
+    accounts: dict[str, int] = {}
+    types: dict[str, int] = {}
+    instruments: dict[str, dict] = {}
+    dates = []
+    for row in rows:
+        accounts[row["account_type"]] = accounts.get(row["account_type"], 0) + 1
+        types[row["type"]] = types.get(row["type"], 0) + 1
+        if row["symbol"]:
+            instruments.setdefault(
+                row["symbol"],
+                {"symbol": row["symbol"], "name": row["name"], "asset_class": row["asset_class"]},
+            )
+        dates.append(row["date"])
+    return {
+        "rows_total": len(rows) + len(errors),
+        "parsed": len(rows),
+        "imported": 0,
+        "duplicates": 0,
+        "errors": [],
+        "warnings": [],
+        "duplicate_samples": [],
+        "error_samples": [],
+        "date_min": min(dates) if dates else None,
+        "date_max": max(dates) if dates else None,
+        "accounts": accounts,
+        "types": types,
+        "instruments": sorted(instruments.values(), key=lambda x: x["symbol"]),
+        "meta": meta,
+        "error_count": len(errors),
+    }
+
+
+def _dedupe(
+    rows: list[dict],
+    errors: list[dict],
+    meta: dict,
+    existing_keys: set[str],
+    existing_hashes: set[str],
+) -> tuple[list[dict], dict]:
+    report = _report_shell(rows, errors, meta)
+    report["errors"] = [
+        {"row": e["row"], "error": e["error"]} for e in errors[:25]
+    ]
+    report["error_count"] = len(errors)
+    new_rows: list[dict] = []
+    seen_keys: set[str] = set()
+    seen_hashes: set[str] = set()
+    seen_fingerprints: dict[tuple, dict] = {}
+    duplicate_samples = []
+    warnings = []
+
+    for row in rows:
+        key = row["dedup_key"]
+        row_hash = row["row_hash"]
+        is_duplicate = False
+        if key in existing_keys or key in seen_keys:
+            is_duplicate = True
+        elif row_hash in existing_hashes or row_hash in seen_hashes:
+            is_duplicate = True
+        if is_duplicate:
+            report["duplicates"] += 1
+            if len(duplicate_samples) < 12:
+                duplicate_samples.append({
+                    "date": row["date"], "type": row["type"],
+                    "name": row["name"], "symbol": row["symbol"],
+                    "amount": row["amount"], "transaction_id": row["transaction_id"],
+                })
+            continue
+
+        # A lightweight in-file near-duplicate warning (same economic row but
+        # a different transaction id).  We still import it because savings
+        # plans can legitimately produce identical rows.
+        fp = (
+            row["date"], row["type"], row["symbol"],
+            round(row["shares"], 8), round(row["amount"], 2),
+        )
+        if fp in seen_fingerprints:
+            warnings.append({
+                "row": row["date"], "type": row["type"], "symbol": row["symbol"],
+                "message": "Possible duplicate row in the same file",
+            })
+        seen_fingerprints[fp] = row
+
+        new_rows.append(row)
+        seen_keys.add(key)
+        seen_hashes.add(row_hash)
+
+    report["imported"] = len(new_rows)
+    report["duplicate_samples"] = duplicate_samples
+    report["warnings"] = warnings[:20]
+    return new_rows, report
+
+
+def preview_import(text: str, replace: bool = False) -> dict:
+    rows, errors, meta = parse_csv(text)
+    existing_keys = set() if replace else db.existing_dedup_keys()
+    existing_hashes = set() if replace else db.existing_row_hashes()
+    _, report = _dedupe(rows, errors, meta, existing_keys, existing_hashes)
+    return report
+
+
+def import_text(text: str, filename: str = "upload.csv", replace: bool = False) -> dict:
+    rows, errors, meta = parse_csv(text)
+    if replace:
+        db.delete_all_data()
+    existing_keys = set() if replace else db.existing_dedup_keys()
+    existing_hashes = set() if replace else db.existing_row_hashes()
+    new_rows, report = _dedupe(rows, errors, meta, existing_keys, existing_hashes)
+
+    for row in new_rows:
+        if row["symbol"]:
+            db.ensure_instrument(row["symbol"], row["name"], row["asset_class"])
+
+    batch_id = db.create_batch(filename, report)
+    imported = db.insert_transactions(new_rows, batch_id)
+    report["imported"] = imported
+    report["filename"] = filename
+    db.set_meta("last_import", db.utcnow())
+    db.bump_version()
+    return report

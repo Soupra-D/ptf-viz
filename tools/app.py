@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Folio — a local, dependency-free portfolio comparison dashboard.
+
+Run with::
+
+    python3 app.py
+
+Then open http://127.0.0.1:8000.  Data is stored in ``data/portfolio.db``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import logging
+import math
+import mimetypes
+import sys
+import traceback
+import urllib.parse
+from datetime import date, datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import portfolio
+from portfolio import analytics, db, importer, market
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+DEMO_FILE = BASE_DIR / "demo" / "sample_transactions.csv"
+
+log = logging.getLogger("folio")
+
+BENCHMARK_PRESETS = [
+    {"name": "Amundi MSCI World (CW8)", "ticker": "CW8:EPA", "yahoo": "CW8.PA"},
+    {"name": "iShares Core S&P 500 (CSSPX)", "ticker": "CSSPX:BIT", "yahoo": "CSSPX.MI"},
+    {"name": "CAC 40", "ticker": ".FCHI:INDEXEPA", "yahoo": "^FCHI"},
+    {"name": "S&P 500", "ticker": ".INX:INDEXSP", "yahoo": "^GSPC"},
+    {"name": "Nasdaq 100", "ticker": ".NDX:INDEXNASDAQ", "yahoo": "^NDX"},
+    {"name": "EURO STOXX 50", "ticker": ".STOXX50E:INDEXEURO", "yahoo": "^STOXX50E"},
+    {"name": "BTC (EUR)", "ticker": "BTC-EUR", "yahoo": "BTC-EUR"},
+    {"name": "Gold (EUR)", "ticker": "4GLD:ETR", "yahoo": "4GLD.DE"},
+]
+
+SCHEMA_COLUMNS = [
+    "datetime", "date", "account_type", "category", "type", "asset_class",
+    "name", "symbol", "shares", "price", "amount", "fee", "tax", "currency",
+    "original_amount", "original_currency", "fx_rate", "description",
+    "transaction_id", "counterparty_name", "counterparty_iban",
+    "payment_reference", "mcc_code",
+]
+
+VALID_INCLUDE_CASH = {"auto", "1", "0", "on", "off", "true", "false"}
+
+
+def sanitize(value: Any) -> Any:
+    """Make a structure JSON-safe: replace NaN/Inf and dates."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): sanitize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize(v) for v in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return value
+
+
+def get_settings() -> dict:
+    try:
+        risk_free = float(db.get_meta("risk_free", "0") or 0)
+    except (TypeError, ValueError):
+        risk_free = 0.0
+    return {
+        "include_cash": db.get_meta("include_cash", "auto"),
+        "default_benchmark": db.get_meta("default_benchmark", "CW8.PA"),
+        "risk_free": risk_free,
+    }
+
+
+def facets() -> dict:
+    with db.db() as conn:
+        accounts = [r["account_type"] for r in conn.execute(
+            "SELECT DISTINCT account_type FROM transactions WHERE account_type IS NOT NULL ORDER BY 1"
+        )]
+        types = [r["type"] for r in conn.execute(
+            "SELECT DISTINCT type FROM transactions WHERE type IS NOT NULL ORDER BY 1"
+        )]
+    return {"accounts": accounts, "types": types}
+
+
+class FolioHandler(BaseHTTPRequestHandler):
+    server_version = "Folio/1.0"
+    protocol_version = "HTTP/1.1"
+
+    # -- infrastructure -------------------------------------------------
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+        log.debug("%s - %s", self.address_string(), fmt % args)
+
+    def _send(self, status: int, body: bytes, content_type: str, cache: str = "no-store") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, payload: Any, status: int = 200) -> None:
+        body = json.dumps(sanitize(payload), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8")
+
+    def _error(self, message: str, status: int = 400) -> None:
+        self._json({"error": message}, status)
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > 150 * 1024 * 1024:
+            raise ValueError("Request body is too large (150 MB max).")
+        raw = self.rfile.read(length) if length else b""
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid JSON body: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object.")
+        return data
+
+    def _query(self) -> dict[str, str]:
+        parsed = urllib.parse.urlparse(self.path)
+        values = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        return {k: v[-1] for k, v in values.items()}
+
+    # -- GET ------------------------------------------------------------
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        try:
+            if parsed.path.startswith("/api/"):
+                self._api_get(parsed.path, self._query())
+            else:
+                self._serve_static(parsed.path)
+        except ValueError as exc:
+            self._error(str(exc), 400)
+        except BrokenPipeError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            log.error("GET %s failed: %s\n%s", self.path, exc, traceback.format_exc())
+            self._error(f"Internal error: {exc}", 500)
+
+    def _api_get(self, path: str, query: dict[str, str]) -> None:
+        if path == "/api/health":
+            self._json({"ok": True, "version": portfolio.__version__, "time": db.utcnow()})
+            return
+
+        if path == "/api/state":
+            stats = db.get_stats()
+            self._json({
+                "empty": stats["transactions"] == 0,
+                "stats": stats,
+                "settings": get_settings(),
+                "facets": facets(),
+                "refreshing": market.get_refresh_status(),
+                "stale": market.is_stale(),
+                "presets": BENCHMARK_PRESETS,
+                "demo_available": DEMO_FILE.exists(),
+            })
+            return
+
+        if path == "/api/summary":
+            market.maybe_start_refresh()
+            data = analytics.summary()
+            self._json(data)
+            return
+
+        if path == "/api/performance":
+            period = (query.get("period") or "ALL").upper()
+            if period not in analytics.PERIODS:
+                raise ValueError(f"Unknown period {period!r}")
+            self._json(analytics.performance(period))
+            return
+
+        if path == "/api/compare":
+            ticker = (query.get("ticker") or "").strip()
+            if not ticker:
+                raise ValueError("Missing ticker")
+            period = (query.get("period") or "1Y").upper()
+            if period not in analytics.PERIODS:
+                raise ValueError(f"Unknown period {period!r}")
+            self._json(analytics.compare(ticker, period))
+            return
+
+        if path == "/api/holdings":
+            model = analytics.build_model()
+            if model.get("empty"):
+                self._json({"empty": True, "holdings": []})
+                return
+            holdings = analytics.holdings_table(model)
+            self._json({
+                "empty": False,
+                "holdings": holdings,
+                "cash": model["total"]["cash"][-1] if model["total"]["cash"] else 0.0,
+                "invested": model["total"]["invested"][-1] if model["total"]["invested"] else 0.0,
+                "realized": sum(model[key]["realized"] for key in ("cto_sim", "pea", "btc")),
+                "buckets": {
+                    "CTO": model["cto"]["value"][-1] if model["cto"]["value"] else 0.0,
+                    "PEA": model["pea"]["value"][-1] if model["pea"]["value"] else 0.0,
+                    "BTC": model["btc"]["value"][-1] if model["btc"]["value"] else 0.0,
+                },
+                "warnings": analytics._warnings(model, holdings),
+            })
+            return
+
+        if path == "/api/transactions":
+            limit = min(max(int(query.get("limit") or 100), 1), 500)
+            offset = max(int(query.get("offset") or 0), 0)
+            rows, total = db.query_transactions(
+                limit=limit, offset=offset,
+                account=(query.get("account") or "").strip(),
+                type_=(query.get("type") or "").strip(),
+                search=(query.get("q") or "").strip(),
+            )
+            self._json({"rows": rows, "total": total, "limit": limit, "offset": offset})
+            return
+
+        if path == "/api/instruments":
+            self._json(self._instruments_payload())
+            return
+
+        if path == "/api/settings":
+            self._json(get_settings())
+            return
+
+        if path == "/api/imports":
+            self._json({"batches": db.get_batches(30)})
+            return
+
+        if path == "/api/refresh/status":
+            self._json({"status": market.get_refresh_status(), "stale": market.is_stale(),
+                        "stats": db.get_stats()})
+            return
+
+        if path == "/api/benchmark/resolve":
+            ticker = (query.get("q") or "").strip()
+            if not ticker:
+                raise ValueError("Missing ticker")
+            resolved = market.resolve_ticker(ticker)
+            result: dict[str, Any] = {"resolved": resolved, "quote": None, "error": None}
+            if resolved.get("symbol"):
+                try:
+                    result["quote"] = market.latest_quote(resolved["symbol"])
+                except Exception as exc:  # noqa: BLE001
+                    result["error"] = str(exc)
+            self._json(result)
+            return
+
+        if path == "/api/export.csv":
+            self._export_csv()
+            return
+
+        if path == "/api/demo":
+            self._json({"available": DEMO_FILE.exists()})
+            return
+
+        self._error("Not found", 404)
+
+    def _instruments_payload(self) -> dict:
+        instruments = db.get_instruments()
+        prices = db.get_prices()
+        txs = db.all_transactions()
+        counts: dict[str, int] = {}
+        for tx in txs:
+            counts[tx["symbol"]] = counts.get(tx["symbol"], 0) + 1
+        rows = []
+        for symbol, inst in instruments.items():
+            price_rows = prices.get(symbol, [])
+            rows.append({
+                **inst,
+                "transactions": counts.get(symbol, 0),
+                "price_count": len(price_rows),
+                "price_first": price_rows[0]["date"] if price_rows else None,
+                "price_last": price_rows[-1]["date"] if price_rows else None,
+                "price_latest": price_rows[-1]["close"] if price_rows else None,
+            })
+        rows.sort(key=lambda item: (-item["transactions"], item["symbol"]))
+        return {"instruments": rows, "refreshing": market.get_refresh_status()}
+
+    # -- POST -----------------------------------------------------------
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        try:
+            body = self._read_json()
+            self._api_post(parsed.path, body)
+        except ValueError as exc:
+            self._error(str(exc), 400)
+        except BrokenPipeError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            log.error("POST %s failed: %s\n%s", self.path, exc, traceback.format_exc())
+            self._error(f"Internal error: {exc}", 500)
+
+    def _api_post(self, path: str, body: dict) -> None:
+        if path == "/api/import/preview":
+            text = str(body.get("csv") or "")
+            if not text.strip():
+                raise ValueError("The CSV is empty.")
+            report = importer.preview_import(text, replace=bool(body.get("replace")))
+            self._json(report)
+            return
+
+        if path == "/api/import":
+            text = str(body.get("csv") or "")
+            if not text.strip():
+                raise ValueError("The CSV is empty.")
+            filename = str(body.get("filename") or "upload.csv")[:200]
+            report = importer.import_text(text, filename=filename, replace=bool(body.get("replace")))
+            # Kick off a price refresh if new data arrived.
+            if report.get("imported"):
+                market.start_refresh(force=False)
+            self._json({**report, "refreshing": market.get_refresh_status()})
+            return
+
+        if path == "/api/demo":
+            if not DEMO_FILE.exists():
+                raise ValueError("Demo file is missing.")
+            text = DEMO_FILE.read_text(encoding="utf-8")
+            report = importer.import_text(text, filename="demo.csv", replace=bool(body.get("replace")))
+            if report.get("imported"):
+                market.start_refresh(force=False)
+            self._json({**report, "refreshing": market.get_refresh_status()})
+            return
+
+        if path == "/api/refresh":
+            force = bool(body.get("force", True))
+            status = market.start_refresh(force=force)
+            self._json({"status": status})
+            return
+
+        if path == "/api/settings":
+            include_cash = str(body.get("include_cash", get_settings()["include_cash"])).lower()
+            if include_cash not in VALID_INCLUDE_CASH:
+                raise ValueError("include_cash must be auto, on or off")
+            if include_cash == "true":
+                include_cash = "on"
+            if include_cash == "false":
+                include_cash = "off"
+            try:
+                risk_free = float(body.get("risk_free", get_settings()["risk_free"]))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("risk_free must be a number") from exc
+            if not (-0.5 <= risk_free <= 1.0):
+                raise ValueError("risk_free is outside the plausible range")
+            default_benchmark = str(body.get("default_benchmark", "")).strip()[:80]
+            db.set_meta("include_cash", include_cash)
+            db.set_meta("risk_free", str(risk_free))
+            db.set_meta("default_benchmark", default_benchmark)
+            db.bump_version()
+            self._json(get_settings())
+            return
+
+        if path.startswith("/api/instruments/"):
+            symbol = urllib.parse.unquote(path[len("/api/instruments/"):])
+            if not symbol:
+                raise ValueError("Missing instrument symbol")
+            inst = db.get_instrument(symbol)
+            if not inst:
+                raise ValueError(f"Unknown instrument {symbol}")
+            yahoo_symbol = str(body.get("yahoo_symbol") or "").strip()
+            if not yahoo_symbol:
+                # Reset to automatic resolution.
+                db.upsert_instrument(
+                    symbol, yahoo_symbol="", status="pending", confidence=None,
+                    alternatives=[], error="", resolved_name="",
+                )
+                market.start_refresh(force=False)
+                self._json({"instrument": db.get_instrument(symbol), "refreshing": market.get_refresh_status()})
+                return
+            # Validate the ticker before saving it.
+            quote = market.latest_quote(yahoo_symbol)
+            db.upsert_instrument(
+                symbol, yahoo_symbol=yahoo_symbol, status="manual", confidence=1.0,
+                resolved_name=quote.get("name") or "", error="",
+                alternatives=[], last_fetched=db.utcnow(),
+            )
+            db.bump_version()
+            market.start_refresh(force=False)
+            self._json({
+                "instrument": db.get_instrument(symbol),
+                "quote": quote,
+                "refreshing": market.get_refresh_status(),
+            })
+            return
+
+        if path == "/api/data/delete":
+            if str(body.get("confirm") or "") != "DELETE":
+                raise ValueError("Send confirm: DELETE to erase all data.")
+            db.delete_all_data()
+            self._json({"ok": True})
+            return
+
+        if path == "/api/benchmark/test":
+            ticker = str(body.get("ticker") or "").strip()
+            if not ticker:
+                raise ValueError("Missing ticker")
+            resolved = market.resolve_ticker(ticker)
+            result: dict[str, Any] = {"resolved": resolved, "quote": None, "error": None}
+            if resolved.get("symbol"):
+                try:
+                    result["quote"] = market.latest_quote(resolved["symbol"])
+                except Exception as exc:  # noqa: BLE001
+                    result["error"] = str(exc)
+            self._json(result)
+            return
+
+        self._error("Not found", 404)
+
+    # -- static ---------------------------------------------------------
+
+    def _serve_static(self, path: str) -> None:
+        if path in ("", "/"):
+            path = "/index.html"
+        relative = urllib.parse.unquote(path).lstrip("/")
+        candidate = (STATIC_DIR / relative).resolve()
+        try:
+            candidate.relative_to(STATIC_DIR.resolve())
+        except ValueError:
+            self._error("Forbidden", 403)
+            return
+        if candidate.is_dir():
+            candidate = candidate / "index.html"
+        if not candidate.is_file():
+            # SPA-ish fallback for unknown non-file paths.
+            if "." not in Path(relative).name:
+                candidate = STATIC_DIR / "index.html"
+            else:
+                self._error("Not found", 404)
+                return
+        content_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+        if candidate.suffix == ".js":
+            content_type = "application/javascript; charset=utf-8"
+        elif candidate.suffix == ".css":
+            content_type = "text/css; charset=utf-8"
+        elif candidate.suffix == ".html":
+            content_type = "text/html; charset=utf-8"
+        cache = "public, max-age=31536000, immutable" if "/vendor/" in str(candidate) else "no-cache"
+        self._send(200, candidate.read_bytes(), content_type, cache)
+
+    # -- export ---------------------------------------------------------
+
+    def _export_csv(self) -> None:
+        rows = db.all_transactions()
+        buffer = io.StringIO()
+        writer = csv.writer(buffer, lineterminator="\n")
+        writer.writerow(SCHEMA_COLUMNS)
+        for row in rows:
+            writer.writerow(["" if row.get(col) is None else row.get(col) for col in SCHEMA_COLUMNS])
+        body = buffer.getvalue().encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", 'attachment; filename="portfolio-transactions.csv"')
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def run(host: str = "127.0.0.1", port: int = 8000) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    db.init()
+    market.maybe_start_refresh()
+    server = ThreadingHTTPServer((host, port), FolioHandler)
+    server.daemon_threads = True
+    url = f"http://{host}:{port}"
+    print(f"\n  Folio is running at {url}\n  Press Ctrl+C to stop.\n")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping…")
+    finally:
+        server.server_close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Folio portfolio dashboard")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args()
+    try:
+        run(args.host, args.port)
+    except OSError as exc:
+        print(f"Could not start server: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

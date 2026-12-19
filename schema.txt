@@ -1,0 +1,183 @@
+CSV SCHEMA
+============================================================
+
+Column: datetime
+Type: STRING
+------------------------------------------------------------
+Column: date
+Type: STRING
+------------------------------------------------------------
+Column: account_type
+Type: ENUM
+Values (2):
+  - DEFAULT
+  - PEA
+------------------------------------------------------------
+Column: category
+Type: ENUM
+Values (4):
+  - CASH
+  - TRADING
+  - CORPORATE_ACTION
+  - DELIVERY
+------------------------------------------------------------
+Column: type
+Type: ENUM
+Values (25):
+  - CUSTOMER_INPAYMENT
+  - BUY
+  - CUSTOMER_INBOUND
+  - DIVIDEND
+  - INTEREST_PAYMENT
+  - SELL
+  - REFERRAL
+  - STOCKPERK
+  - CARD_ORDERING_FEE
+  - CARD_TRANSACTION
+  - CARD_TRANSACTION_INTERNATIONAL
+  - BENEFITS_SAVEBACK
+  - SPLIT
+  - MERGER
+  - GIFT
+  - FREE_DELIVERY
+  - FREE_RECEIPT
+  - TRANSFER_INSTANT_INBOUND
+  - TRANSFER_INBOUND
+  - TRANSFER_DIRECT_DEBIT_INBOUND
+  - TRANSFER_IN
+  - TRANSFER_OUT
+  - TRANSFER_INSTANT_OUTBOUND
+  - TAX_OPTIMIZATION
+  - IPO_SUBSCRIPTION
+------------------------------------------------------------
+Column: asset_class
+Type: ENUM
+Values (3):
+  - STOCK
+  - FUND
+  - CRYPTO
+------------------------------------------------------------
+Column: name
+Type: STRING
+------------------------------------------------------------
+Column: symbol
+Type: ENUM
+Values (41):
+  - US11135F1012
+  - US7561091049
+  - US4581401001
+  - US02079K3059
+  - US5949181045
+  - FR0000120271
+  - US0378331005
+  - US8545021011
+  - US1912161007
+  - JP3756600007
+  - US02005N1000
+  - FR0011726835
+  - US17275R1023
+  - IE00BLNMYC90
+  - US0846707026
+  - US70450Y1038
+  - US0231351067
+  - JP3435000009
+  - US26740W1099
+  - FR0000121014
+  - IE00B8K7KM88
+  - US09247X1019
+  - US01609W1027
+  - BTC
+  - US18915M1071
+  - US09857L1089
+  - US88160R1014
+  - US92826C8394
+  - IE00B5BMR087
+  - US09290D1019
+  - US58506Q1094
+  - US67066G1040
+  - JP3143600009
+  - IE00BLRPRL42
+  - US00724F1012
+  - DK0062498333
+  - IE00B8HGT870
+  - US75734B1008
+  - JP3122400009
+  - US4612021034
+  - US03703U1079
+------------------------------------------------------------
+Column: shares
+Type: FLOAT
+------------------------------------------------------------
+Column: price
+Type: FLOAT
+------------------------------------------------------------
+Column: amount
+Type: FLOAT
+------------------------------------------------------------
+Column: fee
+Type: FLOAT
+------------------------------------------------------------
+Column: tax
+Type: FLOAT
+------------------------------------------------------------
+Column: currency
+Type: ENUM
+Values (1):
+  - EUR
+------------------------------------------------------------
+Column: original_amount
+Type: FLOAT
+------------------------------------------------------------
+Column: original_currency
+Type: ENUM
+Values (5):
+  - USD
+  - JPY
+  - HKD
+  - CHF
+  - DKK
+------------------------------------------------------------
+Column: fx_rate
+Type: FLOAT
+------------------------------------------------------------
+Column: description
+Type: STRING
+------------------------------------------------------------
+Column: transaction_id
+Type: STRING
+------------------------------------------------------------
+Column: counterparty_name
+Type: ENUM
+Values (12):
+  - SOUPRAYENMESTRY
+  - M. SOUPRAYENMESTRY RANGAPAMODELY DA
+  - M.       SOUPRAYENMESTRY
+  - M. SOUPRAYENMESTRY RANGAPAMODELY DANARADJ
+  - Flywire Europe
+  - SOUPRAYENMESTRY RANGAPAMODELY
+  - Shenyi Longkee Tho Armand
+  - M     OU MME SOUPRAYENMESTRY
+  - Clément Denis Guy Azan
+  - M MATHIEU DZIEDZIC
+  - M.       CARPENTIER THOMAS
+  - SCP TYL LEGOUEZ DE BONNIERES DE VULLIOD
+------------------------------------------------------------
+Column: counterparty_iban
+Type: ENUM
+Values (9):
+  - FR7618206003746503385854485
+  - FR7641219160100003394501394
+  - FR7631233123450022600711124
+  - FR7631233123450077680891103
+  - FR7618707001973261997263436
+  - FR7631233123450023599861176
+  - FR7610278064350002182090133
+  - FR7618206001616503902296059
+  - FR6040031000010000121236C59
+------------------------------------------------------------
+Column: payment_reference
+Type: STRING
+------------------------------------------------------------
+Column: mcc_code
+Type: FLOAT
+------------------------------------------------------------

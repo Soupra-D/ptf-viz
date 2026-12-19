@@ -1,0 +1,501 @@
+"""SQLite persistence for the portfolio dashboard.
+
+The app is intentionally dependency-free: only the Python standard library is
+used, so it can be started with ``python3 app.py`` on any recent Python.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DB_PATH = BASE_DIR / "data" / "portfolio.db"
+
+_write_lock = threading.RLock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedup_key TEXT NOT NULL UNIQUE,
+    row_hash TEXT,
+    datetime TEXT,
+    date TEXT NOT NULL,
+    account_type TEXT,
+    category TEXT,
+    type TEXT,
+    asset_class TEXT,
+    name TEXT,
+    symbol TEXT,
+    shares REAL DEFAULT 0,
+    price REAL DEFAULT 0,
+    amount REAL DEFAULT 0,
+    fee REAL DEFAULT 0,
+    tax REAL DEFAULT 0,
+    currency TEXT DEFAULT 'EUR',
+    original_amount REAL DEFAULT 0,
+    original_currency TEXT,
+    fx_rate REAL,
+    description TEXT,
+    transaction_id TEXT,
+    counterparty_name TEXT,
+    counterparty_iban TEXT,
+    payment_reference TEXT,
+    mcc_code REAL,
+    cash_flow REAL DEFAULT 0,
+    external_flow REAL DEFAULT 0,
+    import_batch INTEGER,
+    imported_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);
+CREATE INDEX IF NOT EXISTS idx_tx_symbol ON transactions(symbol);
+CREATE INDEX IF NOT EXISTS idx_tx_type ON transactions(type);
+CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions(account_type);
+CREATE INDEX IF NOT EXISTS idx_tx_hash ON transactions(row_hash);
+
+CREATE TABLE IF NOT EXISTS instruments (
+    symbol TEXT PRIMARY KEY,
+    name TEXT,
+    asset_class TEXT,
+    currency TEXT,
+    yahoo_symbol TEXT,
+    resolved_name TEXT,
+    status TEXT DEFAULT 'pending',
+    confidence REAL,
+    alternatives TEXT,
+    error TEXT,
+    last_fetched TEXT,
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS prices (
+    symbol TEXT NOT NULL,
+    date TEXT NOT NULL,
+    close REAL,
+    adj_close REAL,
+    raw_close REAL,
+    currency TEXT,
+    PRIMARY KEY (symbol, date)
+);
+
+CREATE TABLE IF NOT EXISTS splits (
+    symbol TEXT NOT NULL,
+    date TEXT NOT NULL,
+    ratio REAL NOT NULL,
+    source TEXT,
+    PRIMARY KEY (symbol, date)
+);
+
+CREATE TABLE IF NOT EXISTS fx_rates (
+    date TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    rate REAL NOT NULL,
+    PRIMARY KEY (date, currency)
+);
+
+CREATE TABLE IF NOT EXISTS import_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename TEXT,
+    imported_at TEXT,
+    rows_total INTEGER DEFAULT 0,
+    rows_imported INTEGER DEFAULT 0,
+    rows_duplicate INTEGER DEFAULT 0,
+    rows_error INTEGER DEFAULT 0,
+    report_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
+DEFAULT_META = {
+    "schema_version": "1",
+    "data_version": "1",
+    "include_cash": "auto",
+    "default_benchmark": "CW8.PA",
+    "risk_free": "0",
+    "last_refresh": "",
+    "last_import": "",
+}
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+@contextmanager
+def db() -> Iterator[sqlite3.Connection]:
+    conn = connect()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init() -> None:
+    with _write_lock, db() as conn:
+        conn.executescript(SCHEMA)
+        for key, value in DEFAULT_META.items():
+            conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (key, value))
+
+
+# ---------------------------------------------------------------------------
+# Meta / version
+# ---------------------------------------------------------------------------
+
+
+def get_meta(key: str, default: Any = None) -> Any:
+    with db() as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_meta(key: str, value: Any) -> None:
+    with _write_lock, db() as conn:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, str(value)),
+        )
+
+
+def get_data_version() -> int:
+    try:
+        return int(get_meta("data_version", "1"))
+    except (TypeError, ValueError):
+        return 1
+
+
+def bump_version() -> int:
+    with _write_lock, db() as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'data_version'").fetchone()
+        try:
+            current = int(row["value"]) if row else 1
+        except (TypeError, ValueError):
+            current = 1
+        new = current + 1
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('data_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(new),),
+        )
+    return new
+
+
+# ---------------------------------------------------------------------------
+# Transactions
+# ---------------------------------------------------------------------------
+
+
+TX_FIELDS = [
+    "dedup_key", "row_hash", "datetime", "date", "account_type", "category",
+    "type", "asset_class", "name", "symbol", "shares", "price", "amount",
+    "fee", "tax", "currency", "original_amount", "original_currency",
+    "fx_rate", "description", "transaction_id", "counterparty_name",
+    "counterparty_iban", "payment_reference", "mcc_code", "cash_flow",
+    "external_flow", "import_batch", "imported_at",
+]
+
+
+def insert_transactions(rows: Iterable[dict], batch_id: int | None = None) -> int:
+    imported = 0
+    now = utcnow()
+    with _write_lock, db() as conn:
+        for row in rows:
+            values = [row.get(field) for field in TX_FIELDS]
+            if batch_id is not None:
+                values[TX_FIELDS.index("import_batch")] = batch_id
+            values[TX_FIELDS.index("imported_at")] = now
+            placeholders = ", ".join("?" for _ in TX_FIELDS)
+            cur = conn.execute(
+                f"INSERT OR IGNORE INTO transactions ({', '.join(TX_FIELDS)}) "
+                f"VALUES ({placeholders})",
+                values,
+            )
+            imported += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    return imported
+
+
+def existing_dedup_keys() -> set[str]:
+    with db() as conn:
+        return {r["dedup_key"] for r in conn.execute("SELECT dedup_key FROM transactions")}
+
+
+def existing_row_hashes() -> set[str]:
+    with db() as conn:
+        return {r["row_hash"] for r in conn.execute("SELECT row_hash FROM transactions WHERE row_hash IS NOT NULL")}
+
+
+def all_transactions() -> list[dict]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM transactions ORDER BY date ASC, datetime ASC, id ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def query_transactions(
+    limit: int = 100,
+    offset: int = 0,
+    account: str = "",
+    type_: str = "",
+    search: str = "",
+) -> tuple[list[dict], int]:
+    where = []
+    params: list[Any] = []
+    if account:
+        where.append("account_type = ?")
+        params.append(account)
+    if type_:
+        where.append("type = ?")
+        params.append(type_)
+    if search:
+        where.append("(LOWER(name) LIKE ? OR LOWER(symbol) LIKE ? OR LOWER(description) LIKE ?)")
+        needle = f"%{search.lower()}%"
+        params.extend([needle, needle, needle])
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    with db() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS n FROM transactions{clause}", params).fetchone()["n"]
+        rows = conn.execute(
+            f"SELECT * FROM transactions{clause} ORDER BY date DESC, datetime DESC, id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+    return [dict(r) for r in rows], int(total)
+
+
+def count_transactions() -> int:
+    with db() as conn:
+        return int(conn.execute("SELECT COUNT(*) AS n FROM transactions").fetchone()["n"])
+
+
+# ---------------------------------------------------------------------------
+# Instruments
+# ---------------------------------------------------------------------------
+
+
+def get_instruments() -> dict[str, dict]:
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM instruments").fetchall()
+    return {r["symbol"]: dict(r) for r in rows}
+
+
+def get_instrument(symbol: str) -> dict | None:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM instruments WHERE symbol = ?", (symbol,)).fetchone()
+    return dict(row) if row else None
+
+
+def upsert_instrument(symbol: str, **fields: Any) -> None:
+    if not symbol:
+        return
+    allowed = {
+        "name", "asset_class", "currency", "yahoo_symbol", "resolved_name",
+        "status", "confidence", "alternatives", "error", "last_fetched", "updated_at",
+    }
+    fields = {k: v for k, v in fields.items() if k in allowed}
+    if "alternatives" in fields and not isinstance(fields["alternatives"], str):
+        fields["alternatives"] = json.dumps(fields["alternatives"])
+    fields.setdefault("updated_at", utcnow())
+    with _write_lock, db() as conn:
+        existing = conn.execute("SELECT symbol FROM instruments WHERE symbol = ?", (symbol,)).fetchone()
+        if existing:
+            if fields:
+                sets = ", ".join(f"{key} = ?" for key in fields)
+                conn.execute(
+                    f"UPDATE instruments SET {sets} WHERE symbol = ?",
+                    [*fields.values(), symbol],
+                )
+        else:
+            fields["symbol"] = symbol
+            cols = ", ".join(fields)
+            placeholders = ", ".join("?" for _ in fields)
+            conn.execute(
+                f"INSERT INTO instruments ({cols}) VALUES ({placeholders})",
+                list(fields.values()),
+            )
+
+
+def ensure_instrument(symbol: str, name: str = "", asset_class: str = "") -> None:
+    if not symbol:
+        return
+    with _write_lock, db() as conn:
+        row = conn.execute("SELECT symbol FROM instruments WHERE symbol = ?", (symbol,)).fetchone()
+        if row:
+            if name or asset_class:
+                conn.execute(
+                    "UPDATE instruments SET "
+                    "name = COALESCE(NULLIF(name, ''), ?), "
+                    "asset_class = COALESCE(NULLIF(asset_class, ''), ?), "
+                    "updated_at = ? WHERE symbol = ?",
+                    (name, asset_class, utcnow(), symbol),
+                )
+        else:
+            conn.execute(
+                "INSERT INTO instruments(symbol, name, asset_class, status, updated_at) "
+                "VALUES (?, ?, ?, 'pending', ?)",
+                (symbol, name, asset_class, utcnow()),
+            )
+
+
+# ---------------------------------------------------------------------------
+# Prices / splits / FX
+# ---------------------------------------------------------------------------
+
+
+def upsert_prices(symbol: str, rows: Iterable[dict]) -> int:
+    count = 0
+    with _write_lock, db() as conn:
+        for row in rows:
+            conn.execute(
+                "INSERT INTO prices(symbol, date, close, adj_close, raw_close, currency) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(symbol, date) DO UPDATE SET "
+                "close = excluded.close, adj_close = excluded.adj_close, "
+                "raw_close = excluded.raw_close, currency = excluded.currency",
+                (
+                    symbol, row["date"], row.get("close"), row.get("adj_close"),
+                    row.get("raw_close"), row.get("currency"),
+                ),
+            )
+            count += 1
+    return count
+
+
+def get_prices() -> dict[str, list[dict]]:
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM prices ORDER BY symbol, date").fetchall()
+    out: dict[str, list[dict]] = {}
+    for r in rows:
+        out.setdefault(r["symbol"], []).append(dict(r))
+    return out
+
+
+def replace_splits(symbol: str, rows: Iterable[dict]) -> None:
+    with _write_lock, db() as conn:
+        conn.execute("DELETE FROM splits WHERE symbol = ?", (symbol,))
+        for row in rows:
+            conn.execute(
+                "INSERT OR REPLACE INTO splits(symbol, date, ratio, source) VALUES (?, ?, ?, ?)",
+                (symbol, row["date"], row["ratio"], row.get("source", "yahoo")),
+            )
+
+
+def get_splits() -> dict[str, list[dict]]:
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM splits ORDER BY symbol, date").fetchall()
+    out: dict[str, list[dict]] = {}
+    for r in rows:
+        out.setdefault(r["symbol"], []).append(dict(r))
+    return out
+
+
+def upsert_fx(rows: Iterable[dict]) -> int:
+    count = 0
+    with _write_lock, db() as conn:
+        for row in rows:
+            conn.execute(
+                "INSERT INTO fx_rates(date, currency, rate) VALUES (?, ?, ?) "
+                "ON CONFLICT(date, currency) DO UPDATE SET rate = excluded.rate",
+                (row["date"], row["currency"], row["rate"]),
+            )
+            count += 1
+    return count
+
+
+def get_fx() -> dict[str, list[dict]]:
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM fx_rates ORDER BY date").fetchall()
+    out: dict[str, list[dict]] = {}
+    for r in rows:
+        out.setdefault(r["currency"], []).append(dict(r))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Import batches / maintenance
+# ---------------------------------------------------------------------------
+
+
+def create_batch(filename: str, report: dict) -> int:
+    with _write_lock, db() as conn:
+        cur = conn.execute(
+            "INSERT INTO import_batches(filename, imported_at, rows_total, rows_imported, "
+            "rows_duplicate, rows_error, report_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                filename, utcnow(), report.get("rows_total", 0),
+                report.get("imported", 0), report.get("duplicates", 0),
+                report.get("error_count", len(report.get("errors", []))), json.dumps(report, ensure_ascii=False),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def get_batches(limit: int = 20) -> list[dict]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM import_batches ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["report"] = json.loads(d.pop("report_json") or "{}")
+        except json.JSONDecodeError:
+            d["report"] = {}
+        out.append(d)
+    return out
+
+
+def delete_all_data() -> None:
+    with _write_lock, db() as conn:
+        for table in ("transactions", "prices", "splits", "fx_rates", "instruments", "import_batches"):
+            conn.execute(f"DELETE FROM {table}")
+        conn.execute("DELETE FROM sqlite_sequence")
+    bump_version()
+
+
+def get_stats() -> dict:
+    with db() as conn:
+        tx_count = int(conn.execute("SELECT COUNT(*) AS n FROM transactions").fetchone()["n"])
+        row = conn.execute(
+            "SELECT MIN(date) AS first, MAX(date) AS last FROM transactions"
+        ).fetchone()
+        inst_count = int(conn.execute("SELECT COUNT(*) AS n FROM instruments").fetchone()["n"])
+        resolved = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM instruments WHERE yahoo_symbol IS NOT NULL AND yahoo_symbol != ''"
+        ).fetchone()["n"])
+        unresolved = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM instruments WHERE status = 'unresolved'"
+        ).fetchone()["n"])
+    return {
+        "transactions": tx_count,
+        "first_date": row["first"],
+        "last_date": row["last"],
+        "instruments": inst_count,
+        "resolved_instruments": resolved,
+        "unresolved_instruments": unresolved,
+        "last_refresh": get_meta("last_refresh", ""),
+        "last_import": get_meta("last_import", ""),
+        "data_version": get_data_version(),
+    }
