@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import portfolio
-from portfolio import analytics, db, importer, market
+from portfolio import analytics, db, fundamentals, importer, market
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -152,6 +152,8 @@ class FolioHandler(BaseHTTPRequestHandler):
                 self._serve_static(parsed.path)
         except ValueError as exc:
             self._error(str(exc), 400)
+        except fundamentals.ProviderError as exc:
+            self._error(str(exc), 502)
         except BrokenPipeError:
             pass
         except Exception as exc:  # noqa: BLE001
@@ -266,6 +268,50 @@ class FolioHandler(BaseHTTPRequestHandler):
 
         if path == "/api/export.csv":
             self._export_csv()
+            return
+
+        if path == "/api/stock/providers":
+            self._json({
+                "providers": fundamentals.list_providers(),
+                "default": fundamentals.DEFAULT_PROVIDER,
+            })
+            return
+
+        if path == "/api/stock-analysis":
+            ticker = (query.get("ticker") or "").strip()
+            if not ticker:
+                raise ValueError("Missing ticker")
+            provider = (query.get("provider") or fundamentals.DEFAULT_PROVIDER).strip().lower()
+            fundamentals.provider_meta(provider)
+            refresh = (query.get("refresh") or "").strip().lower() in ("1", "true", "yes")
+            key = fundamentals.cache_key(ticker, provider)
+            if not refresh:
+                cached = db.get_fundamental_cache(provider, key)
+                if cached:
+                    payload = dict(cached["payload"])
+                    payload["cached"] = True
+                    payload["updated_at"] = cached["updated_at"]
+                    self._json(payload)
+                    return
+            analysis = fundamentals.lookup(ticker, provider, force=True) if refresh else fundamentals.lookup(ticker, provider)
+            stored_at = db.put_fundamental_cache(provider, key, analysis)
+            payload = dict(analysis)
+            payload["cached"] = False
+            payload["updated_at"] = stored_at
+            self._json(payload)
+            return
+
+        if path == "/api/stock-pe":
+            ticker = (query.get("ticker") or "").strip()
+            if not ticker:
+                raise ValueError("Missing ticker")
+            provider = (query.get("provider") or fundamentals.DEFAULT_PROVIDER).strip().lower()
+            fundamentals.provider_meta(provider)
+            cached = db.get_fundamental_cache(provider, fundamentals.cache_key(ticker, provider))
+            if cached:
+                self._json(fundamentals.pe_history(ticker, provider, analysis=cached["payload"]))
+            else:
+                self._json(fundamentals.pe_history(ticker, provider))
             return
 
         if path == "/api/demo":
@@ -430,6 +476,8 @@ class FolioHandler(BaseHTTPRequestHandler):
     def _serve_static(self, path: str) -> None:
         if path in ("", "/"):
             path = "/index.html"
+        elif path in ("/stock", "/stock/"):
+            path = "/stock.html"
         relative = urllib.parse.unquote(path).lstrip("/")
         candidate = (STATIC_DIR / relative).resolve()
         try:

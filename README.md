@@ -31,6 +31,13 @@ copy of Chart.js. There are no external Python dependencies to install.
   ETF name. Both series are rebased to 100 in EUR over the selected window,
   with relative return, correlation, beta, tracking error, information ratio
   and annual returns side by side.
+- **Quality screen & DCF** — enter a ticker on the **Quality & DCF** page to
+  pull annual fundamentals from a selectable free data source and score six
+  Graham-style quality indicators: revenue CAGR, FCF CAGR, average ROIC,
+  net debt / FCF, share count change and FCF margin. Each indicator has a
+  pass/fail tile and a history chart (revenue, FCF & SBC, FCF per share, ROIC,
+  net debt / FCF, share count change, FCF margin and gross margin), plus a
+  five-year DCF projection and historical P/E chart.
 - **Holdings and activity views** — current positions by bucket with cost
   basis and P&L, searchable/filterable transaction history, and CSV export.
 
@@ -81,6 +88,13 @@ all data** in Settings) to start over.
   date where both portfolio and benchmark data exist.
 - **CAGR** is the constant yearly rate that compounds the all-time TWR over
   the same number of calendar days.
+- **Quality indicators** use annual statements normalised across providers:
+  revenue growth and FCF growth are 5-year CAGRs; ROIC is
+  `EBIT × (1 − tax / pretax) / average invested capital` averaged over five
+  years; net debt / FCF uses the latest fiscal year; share count change is the
+  total change over five years; FCF margin is the five-year average. When a
+  provider returns fewer fiscal years, the summary uses the available window
+  and the page displays a warning.
 
 ## CSV format
 
@@ -135,6 +149,29 @@ imported.
   you can set a manual Yahoo symbol (or reset to auto); the new symbol is
   validated by fetching its chart before saving.
 
+### Fundamental data sources
+
+The **Quality & DCF** page lets you choose the data source per lookup:
+
+| Source | API | Key | Notes |
+| --- | --- | --- | --- |
+| SEC EDGAR | `data.sec.gov/api/xbrl/companyfacts` | none | Official US-listed 10-K XBRL data, full history. Set `SEC_USER_AGENT` to your app/contact string for SEC fair-access etiquette (a local fallback is used). |
+| EODHD | `eodhd.com/api/fundamentals` | `EODHD_API_KEY` | Global stocks, one request returns all statements; free key has a daily cap. |
+| Alpha Vantage | `alphavantage.co/query` | `ALPHAVANTAGE_API_KEY` | Global stocks, 4 requests per lookup (3 statements + overview); free tier is limited to 25 requests/day. |
+| Financial Modeling Prep | `financialmodelingprep.com/stable` | `FMP_API_KEY` | Global stocks, 4 requests per lookup; free tier has a daily request cap. |
+| Yahoo Finance | `query1.finance.yahoo.com/ws/fundamentals-timeseries` | none | Unofficial endpoint, global, but free annual data only covers 4 fiscal years, so 5-year indicators use the available 3-year window and show a warning. |
+
+Set keyed providers' keys in the environment before starting Folio, for
+example `ALPHAVANTAGE_API_KEY=... FMP_API_KEY=... EODHD_API_KEY=... python3 app.py`.
+Unconfigured keyed sources are disabled in the source selector with a hint.
+
+Each analysed ticker is stored in the local SQLite `fundamental_cache` table
+with its last update time. The next lookup for the same ticker and source shows
+the last update and asks whether to **Use cached data** or **Update data**
+(`refresh=1` bypasses the cache and calls the provider). This keeps the daily
+Alpha Vantage/FMP/EODHD request limits under control. Provider responses are
+also cached in memory per process/day.
+
 The app is intended for local, single-user use on `127.0.0.1` and has no
 authentication. Do not expose it to an untrusted network.
 
@@ -147,8 +184,10 @@ portfolio/
   importer.py             CSV parsing, normalisation, dedup, preview/import
   market.py               Yahoo charts/search, FX, ticker resolution, refresh
   analytics.py            positions, cash, TWR, buckets, risk, compare
+  fundamentals.py         free fundamentals providers, 6 quality indicators, P/E
 static/
   index.html, styles.css, app.js
+  stock.html, stock.js    Quality screen, indicator charts, DCF projection
   vendor/chart.umd.min.js vendored Chart.js
 demo/sample_transactions.csv
 tools/make_demo.py        regenerate the demo CSV from live market data
@@ -164,8 +203,10 @@ The frontend uses a small JSON API: `GET /api/health`, `GET /api/state`,
 `GET /api/transactions`, `GET /api/instruments`, `GET /api/imports`,
 `GET /api/settings`, `GET /api/compare?ticker=&period=`,
 `GET /api/benchmark/resolve?q=`, `GET /api/refresh/status`,
-`GET /api/export.csv`, plus `POST` routes for import/preview, settings,
-instrument overrides, refresh, benchmark testing and data deletion.
+`GET /api/stock/providers`, `GET /api/stock-analysis?ticker=&provider=`,
+`GET /api/stock-pe?ticker=&provider=`, `GET /api/export.csv`, plus `POST`
+routes for import/preview, settings, instrument overrides, refresh, benchmark
+testing and data deletion.
 
 ## Tests
 
