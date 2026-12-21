@@ -401,6 +401,8 @@ tr.row-warning td { background: #fffbeb; }
 }
 .input-wrap input:focus { border-color: #a5b4fc; box-shadow: 0 0 0 3px rgba(99, 102, 241, .14); }
 .compare-form .btn { height: 42px; padding: 0 20px; }
+.compare-scope { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.compare-scope .muted { font-size: 12px; }
 .chips { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; }
 .chip {
   border: 1px solid var(--line); background: #fff; border-radius: 999px;

@@ -25,6 +25,7 @@ const state = {
   route: 'overview',
   overviewPeriod: '1Y',
   comparePeriod: '1Y',
+  compareScope: 'all',
   compareTicker: '',
   compare: null,
   compareLoading: false,
@@ -218,7 +219,7 @@ function lineChart(id, labels, datasets, opts = {}) {
     borderColor: ds.color,
     backgroundColor: ds.fill ? ds.fillColor || COLORS.accentSoft : ds.color,
     fill: ds.fill ? { target: 'origin' } : false,
-    borderWidth: 2,
+    borderWidth: ds.width || 2,
     borderDash: ds.dashed ? [6, 4] : [],
     tension: 0.25,
     pointRadius: 0,
@@ -741,19 +742,21 @@ async function enterCompare() {
   }
 }
 
-async function loadCompare(ticker, period) {
+async function loadCompare(ticker, period, scope = state.compareScope) {
   ticker = String(ticker || '').trim();
   if (!ticker) { toast('Enter a ticker or choose a preset', true); return; }
   state.compareLoading = true;
   state.compareTicker = ticker;
   state.comparePeriod = period;
+  state.compareScope = scope;
   const btn = $('#compareBtn');
   if (btn) { btn.disabled = true; btn.textContent = 'Comparing…'; }
   $$('#comparePeriods button').forEach((b) => b.classList.toggle('active', b.dataset.period === period));
+  $$('#compareScopes button').forEach((b) => b.classList.toggle('active', b.dataset.scope === scope));
   const info = $('#tickerInfo');
   if (info) info.innerHTML = `<span class="muted">Resolving <code>${esc(ticker)}</code> and loading prices…</span>`;
   try {
-    const data = await api(`/api/compare?ticker=${encodeURIComponent(ticker)}&period=${encodeURIComponent(period)}`);
+    const data = await api(`/api/compare?ticker=${encodeURIComponent(ticker)}&period=${encodeURIComponent(period)}&scope=${encodeURIComponent(scope)}`);
     if (data.empty) {
       $('#compareEmpty').hidden = false;
       $('#compareContent').hidden = true;
@@ -781,6 +784,7 @@ function renderCompare(c) {
   const bench = c.benchmark || {};
   const stats = c.stats || {};
   const row = (c.periods || {})[c.period] || {};
+  const scopeLabel = c.scope_label || 'Portfolio';
   const currencyNote = bench.currency && bench.currency !== 'EUR' ? ` · ${esc(bench.currency)} → EUR` : '';
   const confidence = bench.status === 'low_confidence'
     ? '<span class="badge amber sm">low-confidence match — check ticker</span>' : '';
@@ -802,7 +806,7 @@ function renderCompare(c) {
   const bRisk = stats.benchmark || {};
   const cards = [
     {
-      label: `Portfolio · ${PERIOD_LABEL[c.period] || c.period}`,
+      label: `${scopeLabel} · ${PERIOD_LABEL[c.period] || c.period}`,
       value: pct(row.portfolio), cls: signClassPlain(row.portfolio),
       sub: `annualised ${pct(pRisk.cagr)}`,
     },
@@ -814,7 +818,7 @@ function renderCompare(c) {
     {
       label: 'Difference',
       value: pct(row.diff), cls: signClassPlain(row.diff),
-      sub: isNum(row.diff) ? (row.diff >= 0 ? 'portfolio outperformed' : 'portfolio underperformed') : 'not enough data',
+      sub: isNum(row.diff) ? (row.diff >= 0 ? `${scopeLabel} outperformed` : `${scopeLabel} underperformed`) : 'not enough data',
     },
     {
       label: 'Correlation · Beta',
@@ -827,17 +831,47 @@ function renderCompare(c) {
   ).join('');
 
   const series = c.series || { dates: [], portfolio: [], benchmark: [] };
+  const chartTitle = $('#compareChartTitle');
+  if (chartTitle) {
+    chartTitle.textContent = c.scope === 'cto_pea'
+      ? 'CTO, PEA and SUM (CTO + PEA) vs benchmark'
+      : `${scopeLabel} vs benchmark`;
+  }
   const sub = $('#compareChartSub');
-  if (sub) sub.textContent = `Indexed to 100 at ${dateLong(c.start)} · compared through ${dateLong(c.end)} · both in EUR${row.partial ? ' · partial history' : ''}.`;
+  if (sub) sub.textContent = `${scopeLabel} indexed to 100 at ${dateLong(c.start)} · compared through ${dateLong(c.end)} · both in EUR${row.partial ? ' · partial history' : ''}.`;
 
   const labels = series.dates || [];
   const portfolioValues = series.portfolio || [];
   const benchValues = series.benchmark || [];
   if (labels.length) {
-    lineChart('compareChart', labels, [
-      { label: 'Portfolio (TWR)', data: portfolioValues, color: COLORS.accent, fill: false },
-      { label: bench.name || 'Benchmark', data: benchValues, color: COLORS.slate, fill: false, dashed: false },
-    ], {
+    const datasets = [];
+    if (c.scope === 'cto_pea' && Array.isArray(series.components) && series.components.length) {
+      series.components.forEach((component) => {
+        datasets.push({
+          label: component.label,
+          data: component.values,
+          color: BUCKET_COLORS[component.key.toUpperCase()] || COLORS.violet,
+          fill: false,
+          width: 2,
+        });
+      });
+      datasets.push({ label: 'SUM (CTO + PEA)', data: portfolioValues, color: COLORS.slateDark, fill: false, width: 3 });
+    } else {
+      datasets.push({
+        label: scopeLabel === 'Portfolio' ? 'Portfolio (TWR)' : `${scopeLabel} (TWR)`,
+        data: portfolioValues,
+        color: COLORS.accent,
+        fill: false,
+      });
+    }
+    datasets.push({
+      label: bench.name || 'Benchmark',
+      data: benchValues,
+      color: COLORS.slate,
+      fill: false,
+      dashed: c.scope === 'cto_pea',
+    });
+    lineChart('compareChart', labels, datasets, {
       legend: true,
       titleFormat: (raw) => dateLong(raw),
       valueFormat: (v) => Number(v).toFixed(2),
@@ -859,7 +893,7 @@ function renderCompare(c) {
     </tr>`;
   }).join('');
   $('#comparePeriodTable').innerHTML = `<table class="data">
-    <thead><tr><th>Period</th><th class="right">Portfolio</th><th class="right">Benchmark</th><th class="right">Difference</th></tr></thead>
+    <thead><tr><th>Period</th><th class="right">${esc(scopeLabel)}</th><th class="right">Benchmark</th><th class="right">Difference</th></tr></thead>
     <tbody>${periodRows}</tbody></table>`;
 
   const riskRow = (label, a, b, rel = '—', fmt = pct) => `<tr>
@@ -879,7 +913,7 @@ function renderCompare(c) {
     riskRow('Information ratio', null, null, ratio(stats.information_ratio)),
   ].join('');
   $('#compareRiskTable').innerHTML = `<table class="data">
-    <thead><tr><th>Metric</th><th class="right">Portfolio</th><th class="right">Benchmark</th><th class="right">Relative</th></tr></thead>
+    <thead><tr><th>Metric</th><th class="right">${esc(scopeLabel)}</th><th class="right">Benchmark</th><th class="right">Relative</th></tr></thead>
     <tbody>${riskRows}</tbody></table>`;
 
   const annual = c.annual_returns || [];
@@ -888,7 +922,7 @@ function renderCompare(c) {
     const pData = annual.map((r) => (isNum(r.portfolio) ? r.portfolio * 100 : null));
     const bData = annual.map((r) => (isNum(r.benchmark) ? r.benchmark * 100 : null));
     barChart('compareAnnualChart', yearLabels, [
-      { label: 'Portfolio', data: pData, colors: pData.map((v) => (isNum(v) && v < 0 ? '#f87171' : COLORS.accent)) },
+      { label: scopeLabel, data: pData, colors: pData.map((v) => (isNum(v) && v < 0 ? '#f87171' : COLORS.accent)) },
       { label: bench.name || 'Benchmark', data: bData, color: COLORS.slate },
     ], { legend: true, tickFormat: (v) => `${Number(v).toFixed(0)}%` });
   } else {
@@ -1441,6 +1475,7 @@ async function deleteAllData() {
     state.summary = null;
     state.compare = null;
     state.compareTicker = '';
+    state.compareScope = 'all';
     state.holdings = [];
     toast('All data deleted');
     await refreshState();
@@ -1527,7 +1562,14 @@ function bindEvents() {
     if (!btn) return;
     state.comparePeriod = btn.dataset.period;
     $$('#comparePeriods button').forEach((b) => b.classList.toggle('active', b === btn));
-    if (state.compareTicker) loadCompare(state.compareTicker, state.comparePeriod);
+    if (state.compareTicker) loadCompare(state.compareTicker, state.comparePeriod, state.compareScope);
+  });
+  $('#compareScopes').addEventListener('click', (event) => {
+    const btn = event.target.closest('button[data-scope]');
+    if (!btn) return;
+    state.compareScope = btn.dataset.scope;
+    $$('#compareScopes button').forEach((b) => b.classList.toggle('active', b === btn));
+    if (state.compareTicker) loadCompare(state.compareTicker, state.comparePeriod, state.compareScope);
   });
 
   // Overview

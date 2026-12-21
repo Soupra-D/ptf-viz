@@ -561,6 +561,91 @@ class PerformanceAndCompareTest(TempDbTestCase):
         self.assertTrue(analytics.compare("BENCH", "1Y")["empty"])
         self.assertEqual(analytics.annual_returns(analytics.build_model()), [])
 
+    def test_compare_rejects_unknown_scope(self) -> None:
+        resolved, fake_chart = self._stub_benchmark("BENCH")
+        with mock.patch.object(market, "resolve_ticker", return_value=resolved), \
+             mock.patch.object(market, "fetch_chart", side_effect=fake_chart):
+            with self.assertRaisesRegex(ValueError, "Unknown portfolio scope"):
+                analytics.compare("BENCH", "ALL", "invalid")
+
+
+class CompareScopeTest(TempDbTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.add_rows([
+            deposit(60, 1500),
+            buy(60, "CTO", 10, 100, -1000),
+            deposit(60, 1000, account="PEA"),
+            buy(60, "PEA", 10, 100, -1000, account="PEA"),
+            buy(60, "BTC", 1, 500, -500, asset_class="CRYPTO"),
+        ])
+        for symbol, values in (
+            ("CTO", (100.0, 110.0, 120.0)),
+            ("PEA", (100.0, 110.0, 130.0)),
+            ("BTC", (500.0, 500.0, 1000.0)),
+        ):
+            self.seed_market(symbol, [
+                (day(60), values[0]), (day(30), values[1]), (day(0), values[2]),
+            ])
+
+    def _stub_benchmark(self):
+        dates = [(TODAY - timedelta(days=n)).isoformat() for n in range(60, -1, -1)]
+        closes = [100.0 + 20.0 * (60 - n) / 60.0 for n in range(60, -1, -1)]
+        points = [{"date": d, "close": c, "adj_close": c, "raw_close": c, "currency": "EUR"}
+                  for d, c in zip(dates, closes)]
+        resolved = {"symbol": "BENCH.X", "name": "Benchmark", "exchange": "Test",
+                    "status": "resolved", "confidence": 1.0, "alternatives": []}
+        chart = {"symbol": "BENCH.X", "name": "Benchmark", "currency": "EUR",
+                 "exchange": "Test", "points": points, "splits": [], "dividends": []}
+        return resolved, chart
+
+    def test_compare_scopes_select_expected_portfolio(self) -> None:
+        resolved, chart = self._stub_benchmark()
+        expected = {
+            "all": 0.40,
+            "cto": 0.20,
+            "pea": 0.30,
+            "btc": 1.00,
+            "cto_pea": 0.25,
+        }
+        with mock.patch.object(market, "resolve_ticker", return_value=resolved), \
+             mock.patch.object(market, "fetch_chart", return_value=chart):
+            for scope, value in expected.items():
+                with self.subTest(scope=scope):
+                    result = analytics.compare("BENCH", "ALL", scope)
+                    self.assertEqual(result["scope"], scope)
+                    self.assertAlmostEqual(result["periods"]["ALL"]["portfolio"], value, places=6)
+                    self.assertAlmostEqual(
+                        result["series"]["portfolio"][-1] / 100.0 - 1.0, value, places=6
+                    )
+                    self.assertAlmostEqual(
+                        result["stats"]["portfolio"]["total_return"], value, places=6
+                    )
+
+    def test_cto_pea_compare_includes_component_and_sum_lines(self) -> None:
+        resolved, chart = self._stub_benchmark()
+        with mock.patch.object(market, "resolve_ticker", return_value=resolved), \
+             mock.patch.object(market, "fetch_chart", return_value=chart):
+            result = analytics.compare("BENCH", "ALL", "cto_pea")
+
+        series = result["series"]
+        components = {item["key"]: item for item in series["components"]}
+        self.assertEqual(set(components), {"cto", "pea"})
+        self.assertEqual(components["cto"]["label"], "CTO")
+        self.assertEqual(components["pea"]["label"], "PEA")
+        for component in components.values():
+            self.assertEqual(len(component["values"]), len(series["dates"]))
+        self.assertAlmostEqual(components["cto"]["values"][-1] / 100.0 - 1.0, 0.20, places=6)
+        self.assertAlmostEqual(components["pea"]["values"][-1] / 100.0 - 1.0, 0.30, places=6)
+        self.assertAlmostEqual(series["portfolio"][-1] / 100.0 - 1.0, 0.25, places=6)
+        self.assertEqual(len(series["dates"]), len(series["portfolio"]))
+        self.assertEqual(len(series["dates"]), len(series["benchmark"]))
+        compounded = 1.0
+        for row in result["annual_returns"]:
+            if row["portfolio"] is not None:
+                compounded *= 1.0 + row["portfolio"]
+        self.assertAlmostEqual(compounded - 1.0, 0.25, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

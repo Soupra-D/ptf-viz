@@ -197,6 +197,16 @@
             <button type="button" data-period="5Y">5Y</button>
             <button type="button" data-period="ALL">All</button>
           </div>
+          <div class="compare-scope">
+            <span class="muted">Portfolio scope</span>
+            <div class="seg" id="compareScopes">
+              <button type="button" data-scope="all" class="active">All</button>
+              <button type="button" data-scope="cto">CTO</button>
+              <button type="button" data-scope="pea">PEA</button>
+              <button type="button" data-scope="btc">BTC</button>
+              <button type="button" data-scope="cto_pea">CTO + PEA</button>
+            </div>
+          </div>
           <div id="tickerInfo"></div>
         </div>
 
@@ -212,7 +222,7 @@
           <div class="card chart-card">
             <div class="card-head">
               <div>
-                <h2>Portfolio vs benchmark</h2>
+                <h2 id="compareChartTitle">Portfolio vs benchmark</h2>
                 <p class="muted" id="compareChartSub">Both indexed to 100 at the start of the window.</p>
               </div>
             </div>

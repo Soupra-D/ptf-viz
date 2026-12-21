@@ -21,6 +21,24 @@ from .importer import (
 )
 
 PERIODS = ["1D", "1W", "1M", "3M", "6M", "YTD", "1Y", "5Y", "ALL"]
+COMPARE_SCOPES = {
+    "all": "Portfolio",
+    "cto": "CTO",
+    "pea": "PEA",
+    "btc": "BTC",
+    "cto_pea": "CTO + PEA",
+}
+_COMPARE_SCOPE_ALIASES = {
+    "all": "all",
+    "portfolio": "all",
+    "total": "all",
+    "cto": "cto",
+    "pea": "pea",
+    "btc": "btc",
+    "cto_pea": "cto_pea",
+    "cto+pea": "cto_pea",
+    "cto-pea": "cto_pea",
+}
 INCOME_TYPES = {"DIVIDEND", "INTEREST_PAYMENT"}
 # In-kind delivery rows that some Trade Republic exports emit twice for the
 # same existing position (a mirrored snapshot with a new transaction id and a
@@ -511,6 +529,40 @@ def _derive_bucket(total: dict, pea: dict, btc: dict) -> dict:
     }
 
 
+def _combine_series(series_list: list[dict]) -> dict:
+    """Combine aligned daily series into one cash-flow-adjusted TWR series."""
+    if not series_list:
+        raise ValueError("At least one series is required.")
+    dates = series_list[0]["dates"]
+    values, cash, holdings, externals, investeds, daily, twr = [], [], [], [], [], [], []
+    twr_value = 1.0
+    previous = 0.0
+    for i, _ in enumerate(dates):
+        value = sum(series["value"][i] for series in series_list)
+        external = sum(series["external"][i] for series in series_list)
+        if previous > 0.01:
+            denominator = previous + external
+            ret = value / denominator - 1.0 if denominator > 0.01 else 0.0
+        else:
+            ret = 0.0
+        if not math.isfinite(ret) or abs(ret) > 5:
+            ret = 0.0
+        twr_value *= 1.0 + ret
+        values.append(value)
+        cash.append(sum(series["cash"][i] for series in series_list))
+        holdings.append(sum(series["holdings"][i] for series in series_list))
+        externals.append(external)
+        investeds.append(sum(series["invested"][i] for series in series_list))
+        daily.append(ret)
+        twr.append(twr_value)
+        previous = value
+    return {
+        "dates": dates, "value": values, "cash": cash, "holdings": holdings,
+        "external": externals, "invested": investeds, "daily_return": daily,
+        "twr": twr, "positions": {}, "cost": {}, "realized": 0.0, "income": 0.0,
+    }
+
+
 def build_model(force: bool = False) -> dict:
     version = db.get_data_version()
     include_cash_setting = str(db.get_meta("include_cash", "auto"))
@@ -524,7 +576,7 @@ def build_model(force: bool = False) -> dict:
         model = {
             "empty": True, "ctx": ctx, "mode": "none", "inception": None,
             "end": date.today(), "total": None, "pea": None, "btc": None,
-            "cto": None, "market_dates": [],
+            "cto": None, "cto_pea": None, "market_dates": [],
         }
         _model_cache[cache_key] = model
         return model
@@ -554,6 +606,7 @@ def build_model(force: bool = False) -> dict:
     btc = simulate(ctx, btc_txs, inception, end, "none", _trade_external)
     cto_sim = simulate(ctx, cto_txs, inception, end, mode, lambda tx: float(tx.get("external_flow") or 0) if mode == "full" else _trade_external(tx))
     cto = _derive_bucket(total, pea, btc)
+    cto_pea = _combine_series([cto, pea])
 
     market_dates: set[str] = set()
     for rows in ctx["prices"].values():
@@ -574,6 +627,7 @@ def build_model(force: bool = False) -> dict:
         "pea": pea,
         "btc": btc,
         "cto": cto,
+        "cto_pea": cto_pea,
         "cto_sim": cto_sim,
         "market_dates": market_dates,
     }
@@ -1030,10 +1084,10 @@ def performance(period: str = "ALL") -> dict:
 
 
 def annual_returns(model: dict, benchmark: dict | None = None, end: date | None = None,
-                   start_month: int = 1) -> list[dict]:
+                   start_month: int = 1, series: dict | None = None) -> list[dict]:
     if model.get("empty"):
         return []
-    total = model["total"]
+    total = series or model["total"]
     inception = model["inception"]
     end = end or model["end"]
     rows = []
@@ -1257,13 +1311,36 @@ def _benchmark_period_metrics(bench: dict, inception: date, end: date) -> dict:
     return out
 
 
-def compare(ticker: str, period: str = "1Y") -> dict:
+def _normalize_compare_scope(scope: str | None) -> str:
+    key = str(scope or "all").strip().lower().replace(" ", "")
+    key = _COMPARE_SCOPE_ALIASES.get(key, key)
+    if key not in COMPARE_SCOPES:
+        raise ValueError(f"Unknown portfolio scope {scope!r}")
+    return key
+
+
+def _compare_series(model: dict, scope: str) -> dict:
+    if scope == "all":
+        return model["total"]
+    if scope == "cto":
+        return model["cto"]
+    if scope == "pea":
+        return model["pea"]
+    if scope == "btc":
+        return model["btc"]
+    if scope == "cto_pea":
+        return model["cto_pea"]
+    raise ValueError(f"Unknown portfolio scope {scope!r}")
+
+
+def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
+    scope = _normalize_compare_scope(scope)
     model = build_model()
     if model.get("empty"):
         return {"empty": True, "error": "Import transactions first."}
     inception = model["inception"]
     end = model["end"]
-    total = model["total"]
+    selected = _compare_series(model, scope)
     risk_free = float(model["ctx"]["settings"].get("risk_free") or 0)
     bench = _benchmark_series(ticker, inception, end)
     if not bench["dates"]:
@@ -1280,7 +1357,7 @@ def compare(ticker: str, period: str = "1Y") -> dict:
         raise ValueError("The benchmark has no overlapping history with the portfolio.")
 
     market_dates = [d for d in model["market_dates"] if d <= compare_end.isoformat()]
-    portfolio_periods = period_metrics(total, market_dates, inception, compare_end)
+    portfolio_periods = period_metrics(selected, market_dates, inception, compare_end)
     benchmark_periods = _benchmark_period_metrics(bench, inception, compare_end)
     end_s = compare_end.isoformat()
 
@@ -1303,15 +1380,15 @@ def compare(ticker: str, period: str = "1Y") -> dict:
     requested_start = inception if period == "ALL" else period_start(period, compare_end, inception)
     start = max(requested_start, inception)
     partial = requested_start < inception or requested_start < bench_first
-    dates = total["dates"]
+    dates = selected["dates"]
     # Base both sides on the last observation at or before the window start.
     first = max(bisect.bisect_right(dates, start.isoformat()) - 1, 0)
     last = bisect.bisect_right(dates, end_s) - 1
     if last < first:
         raise ValueError("The benchmark has no overlapping history with the portfolio.")
     subset_dates = dates[first:last + 1]
-    base = total["twr"][first] if first < len(total["twr"]) else 1.0
-    portfolio_values = [100.0 * total["twr"][i] / base for i in range(first, last + 1)] if base else []
+    base = selected["twr"][first] if first < len(selected["twr"]) else 1.0
+    portfolio_values = [100.0 * selected["twr"][i] / base for i in range(first, last + 1)] if base else []
     bench_dates, bench_values = _align_benchmark(bench, subset_dates)
     if not bench_dates:
         raise ValueError("The benchmark has no overlapping history with the portfolio.")
@@ -1329,6 +1406,22 @@ def compare(ticker: str, period: str = "1Y") -> dict:
     series = _downsample(common_dates, common_portfolio)
     bench_series = _downsample(common_dates, bench_index)
 
+    components = []
+    if scope == "cto_pea":
+        for key, label in (("cto", "CTO"), ("pea", "PEA")):
+            component = model[key]
+            component_base = component["twr"][first] if first < len(component["twr"]) else 1.0
+            component_values = (
+                [100.0 * component["twr"][i] / component_base for i in range(first, last + 1)]
+                if component_base else []
+            )
+            component_series = _downsample(common_dates, component_values[p_index:p_index + length])
+            components.append({
+                "key": key,
+                "label": label,
+                "values": [point["value"] for point in component_series],
+            })
+
     # Correlation / beta / tracking error on aligned market dates.
     common_start = _parse_iso(common_dates[0]) if common_dates else start
     window_market_dates = [d for d in market_dates if common_start.isoformat() <= d <= end_s]
@@ -1340,8 +1433,8 @@ def compare(ticker: str, period: str = "1Y") -> dict:
             continue
         b0 = _at(bench["dates"], bench["values"], d0)
         b1 = _at(bench["dates"], bench["values"], d1)
-        p0 = _at(total["dates"], total["twr"], d0)
-        p1 = _at(total["dates"], total["twr"], d1)
+        p0 = _at(selected["dates"], selected["twr"], d0)
+        p1 = _at(selected["dates"], selected["twr"], d1)
         if b0 and b1 and p0 and p1:
             port_returns.append(p1 / p0 - 1.0)
             bench_returns.append(b1 / b0 - 1.0)
@@ -1366,7 +1459,7 @@ def compare(ticker: str, period: str = "1Y") -> dict:
         except statistics.StatisticsError:
             pass
 
-    portfolio_window = _window_risk(total, market_dates, common_start, compare_end, risk_free)
+    portfolio_window = _window_risk(selected, market_dates, common_start, compare_end, risk_free)
     benchmark_window = _benchmark_window_risk(bench, common_start, compare_end, risk_free)
     if tracking_error and portfolio_window.get("cagr") is not None and benchmark_window.get("cagr") is not None:
         information_ratio = (portfolio_window["cagr"] - benchmark_window["cagr"]) / tracking_error
@@ -1374,6 +1467,8 @@ def compare(ticker: str, period: str = "1Y") -> dict:
     return {
         "empty": False,
         "period": period,
+        "scope": scope,
+        "scope_label": COMPARE_SCOPES[scope],
         "start": common_dates[0] if common_dates else start.isoformat(),
         "end": end_s,
         "portfolio_end": end.isoformat(),
@@ -1393,6 +1488,7 @@ def compare(ticker: str, period: str = "1Y") -> dict:
             "dates": [point["date"] for point in series],
             "portfolio": [point["value"] for point in series],
             "benchmark": [point["value"] for point in bench_series],
+            "components": components,
         },
         "periods": period_rows,
         "stats": {
@@ -1403,6 +1499,6 @@ def compare(ticker: str, period: str = "1Y") -> dict:
             "tracking_error": tracking_error,
             "information_ratio": information_ratio,
         },
-        "annual_returns": annual_returns(model, bench, compare_end),
+        "annual_returns": annual_returns(model, bench, compare_end, series=selected),
         "warnings": _warnings(model, holdings_table(model)),
     }

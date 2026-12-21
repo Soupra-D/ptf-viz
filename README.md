@@ -28,9 +28,11 @@ copy of Chart.js. There are no external Python dependencies to install.
   (crypto holdings).
 - **Benchmark comparison** — enter a Google Finance ticker such as `CW8:EPA`,
   `AAPL:NASDAQ`, `.INX:INDEXSP`, a Yahoo symbol such as `^GSPC` / `SPY`, or an
-  ETF name. Both series are rebased to 100 in EUR over the selected window,
-  with relative return, correlation, beta, tracking error, information ratio
-  and annual returns side by side.
+  ETF name. Compare the whole portfolio, CTO only, PEA only, BTC only, or
+  CTO + PEA. The CTO + PEA view shows separate CTO and PEA lines plus the
+  combined SUM line against the benchmark. Series are rebased to 100 in EUR
+  over the selected window, with relative return, correlation, beta, tracking
+  error, information ratio and annual returns side by side.
 - **Quality screen & DCF** — enter a ticker on the **Quality & DCF** page to
   pull annual fundamentals from a selectable free data source and score six
   Graham-style quality indicators: revenue CAGR, FCF CAGR, average ROIC,
@@ -252,7 +254,7 @@ The frontend uses a small JSON API: `GET /api/health`,
 `GET /api/auth/status`, `GET /api/account`, `GET /api/users` (admin),
 `GET /api/state`, `GET /api/summary`, `GET /api/performance?period=`,
 `GET /api/holdings`, `GET /api/transactions`, `GET /api/instruments`,
-`GET /api/imports`, `GET /api/settings`, `GET /api/compare?ticker=&period=`,
+`GET /api/imports`, `GET /api/settings`, `GET /api/compare?ticker=&period=&scope=`,
 `GET /api/benchmark/resolve?q=`, `GET /api/refresh/status`,
 `GET /api/stock/providers`, `GET /api/stock-analysis?ticker=&provider=`,
 `GET /api/stock-pe?ticker=&provider=`, `GET /api/export.csv`. Authentication
