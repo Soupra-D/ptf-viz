@@ -1,4 +1,21 @@
 const byId = id => document.getElementById(id);
+
+async function fetchJson(url, options) {
+  const response = await fetch(url, options);
+  if (response.status === 401) {
+    const next = location.pathname + location.search;
+    location.replace('/login.html?next=' + encodeURIComponent(next));
+    throw new Error('Session expired. Sign in again.');
+  }
+  let data = null;
+  try {
+    data = await response.json();
+  } catch (_) {
+    data = null;
+  }
+  if (!response.ok) throw new Error((data && (data.error || data.message)) || `Request failed (${response.status})`);
+  return data;
+}
 const number = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
 const providerMeta = new Map();
 let financialYears = [];
@@ -340,9 +357,7 @@ function updateProviderNote() {
 async function loadProviders() {
   const select = byId('provider');
   try {
-    const response = await fetch('/api/stock/providers');
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'Could not load data sources');
+    const data = await fetchJson('/api/stock/providers');
     select.replaceChildren();
     for (const provider of data.providers || []) {
       providerMeta.set(provider.id, provider);
@@ -407,13 +422,11 @@ async function loadPE(ticker, provider, version) {
   byId('pePlot').hidden = true;
   Chart.getChart(byId('peChart'))?.destroy();
   try {
-    const response = await fetch(
+    const years = await fetchJson(
       `/api/stock-pe?ticker=${encodeURIComponent(ticker)}&provider=${encodeURIComponent(provider)}`
     );
-    const years = await response.json();
     if (version !== lookupVersion) return;
-    if (!response.ok) throw new Error(years.error || 'Could not load P/E history');
-    if (!Array.isArray(years)) throw new Error(years.error || 'No P/E history available');
+    if (!Array.isArray(years)) throw new Error('No P/E history available');
     if (!years.some(year => year.pe != null)) {
       status.textContent = 'No comparable prices and positive diluted earnings available.';
       return;
@@ -454,10 +467,7 @@ function setSubmitBusy(busy, button = lastSubmitButton) {
 async function requestAnalysis(ticker, provider, refresh = false) {
   const params = new URLSearchParams({ticker, provider});
   if (refresh) params.set('refresh', '1');
-  const response = await fetch(`/api/stock-analysis?${params.toString()}`);
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || 'Analysis failed');
-  return data;
+  return fetchJson(`/api/stock-analysis?${params.toString()}`);
 }
 
 function showRendered(data, ticker, provider, version, message) {

@@ -40,6 +40,11 @@ copy of Chart.js. There are no external Python dependencies to install.
   five-year DCF projection and historical P/E chart.
 - **Holdings and activity views** — current positions by bucket with cost
   basis and P&L, searchable/filterable transaction history, and CSV export.
+- **Accounts, sessions and user management** — first-run administrator setup,
+  password login/logout, HttpOnly server-side sessions, three-attempt account
+  lockout, per-user portfolio databases, and an account page for changing
+  passwords and administering users (create, unlock, disable/enable, reset
+  password, delete).
 
 ## Quick start
 
@@ -51,16 +56,59 @@ Requires Python 3.10+ (no `pip install` needed).
 python3 app.py --port 8123
 ```
 
-Open the address shown in the terminal. On first run, either:
+Open the address shown in the terminal. On first run, create the first
+administrator account on the sign-in page; it keeps the existing
+`data/portfolio.db` so an earlier local install keeps its data. Then either:
 
 1. go to **Import** and drop your Trade Republic CSV, or
 2. click **Load demo portfolio** to import the bundled
    [`demo/sample_transactions.csv`](demo/sample_transactions.csv).
 
 Demo data is generated for 2022–2025-style trades and deposits and can be
-re-imported safely; duplicate rows are skipped. The database lives in
-`data/portfolio.db` and is created automatically. Delete it (or use **Delete
-all data** in Settings) to start over.
+re-imported safely; duplicate rows are skipped. The first user's database lives
+in `data/portfolio.db`; every later user gets `data/users/user-<id>.db`. Delete
+a user's data (or use **Delete all data** in Settings) to start over.
+
+## Accounts, sessions and multi-user isolation
+
+- **First-run setup.** `data/accounts.sqlite3` stores accounts and sessions.
+  When it has no users, the sign-in page asks for a username and a password of
+  at least 12 characters and creates the first administrator. For Docker and
+  automated deployments, set `FOLIO_ADMIN_PASSWORD` (and optionally
+  `FOLIO_ADMIN_USERNAME`, default `admin`) before first start to bootstrap the
+  first administrator. Passwords must be at least 12 characters, and known
+  placeholder values are rejected. Existing accounts are never modified by
+  these variables. The bootstrap account must choose a new password on first
+  sign-in before any other page or API is available. User 1 is bound to
+  `data/portfolio.db` for backwards compatibility with existing installs;
+  additional users get isolated `data/users/user-<id>.db` databases.
+- **Sessions.** Login issues a random token in an `HttpOnly`, `SameSite=Lax`
+  cookie. Only its SHA-256 digest is stored in SQLite. The default lifetime is
+  7 days; set `FOLIO_SESSION_TTL` (300–7776000 seconds) to change it. Every
+  API route except `/api/health`, `/api/auth/status`, `/api/auth/login`,
+  `/api/auth/setup` and `/api/auth/logout` requires a valid session, and
+  unauthenticated page requests redirect to `/login.html`.
+- **Passwords and lockout.** Passwords are hashed with `scrypt` and a random
+  per-user salt. Three failed logins lock the account and revoke its sessions
+  until an administrator clicks **Unlock**. Changing or resetting a password
+  revokes sessions for that account. The new password must differ from the
+  current one when changing it yourself.
+- **User administration.** Open **Account** from the top bar. Administrators
+  can create users (optionally administrators), unlock locked accounts,
+  disable/enable accounts, reset passwords and delete non-primary users and
+  their portfolio databases. Administrators cannot disable or delete their own
+  account or remove the last active administrator.
+- **Production/SaaS checklist.** Serve over HTTPS through a TLS-terminating
+  reverse proxy, set `FOLIO_COOKIE_SECURE=1` if the proxy does not send
+  `X-Forwarded-Proto: https`, bind Folio behind the proxy, and persist the
+  whole `data/` directory (accounts plus every user's portfolio database).
+  Back up `data/accounts.sqlite3` together with `data/portfolio.db` and
+  `data/users/`. `FOLIO_ADMIN_PASSWORD` is a one-time bootstrap secret: after
+  the forced password change it is ignored on later restarts. For Docker
+  Compose, copy `.env.example` to `.env` and replace the placeholder before
+  deploying. To reset all accounts on an install, stop Folio and remove
+  `data/accounts.sqlite3`; the next startup or setup page creates a fresh
+  administrator attached to `data/portfolio.db`.
 
 ## How the numbers work
 
@@ -172,21 +220,23 @@ the last update and asks whether to **Use cached data** or **Update data**
 Alpha Vantage/FMP/EODHD request limits under control. Provider responses are
 also cached in memory per process/day.
 
-The app is intended for local, single-user use on `127.0.0.1` and has no
-authentication. Do not expose it to an untrusted network.
+See [Accounts, sessions and multi-user isolation](#accounts-sessions-and-multi-user-isolation)
+for authentication, per-user databases and production deployment notes.
 
 ## Project layout
 
 ```
-app.py                    stdlib HTTP server, JSON API, static/CSV serving
+app.py                    stdlib HTTP server, auth middleware, JSON API, static/CSV serving
 portfolio/
-  db.py                   SQLite schema and data access
+  auth.py                 scrypt accounts, hashed sessions, user admin, DB isolation
+  db.py                   SQLite schema, data access, per-context database path
   importer.py             CSV parsing, normalisation, dedup, preview/import
-  market.py               Yahoo charts/search, FX, ticker resolution, refresh
+  market.py               Yahoo charts/search, FX, ticker resolution, per-user refresh
   analytics.py            positions, cash, TWR, buckets, risk, compare
   fundamentals.py         free fundamentals providers, 6 quality indicators, P/E
 static/
   index.html, styles.css, app.js
+  login.html, account.html, account.js  sign-in, password and user management
   stock.html, stock.js    Quality screen, indicator charts, DCF projection
   vendor/chart.umd.min.js vendored Chart.js
 demo/sample_transactions.csv
@@ -198,15 +248,18 @@ run.sh                    convenience launcher
 
 ### HTTP API
 
-The frontend uses a small JSON API: `GET /api/health`, `GET /api/state`,
-`GET /api/summary`, `GET /api/performance?period=`, `GET /api/holdings`,
-`GET /api/transactions`, `GET /api/instruments`, `GET /api/imports`,
-`GET /api/settings`, `GET /api/compare?ticker=&period=`,
+The frontend uses a small JSON API: `GET /api/health`,
+`GET /api/auth/status`, `GET /api/account`, `GET /api/users` (admin),
+`GET /api/state`, `GET /api/summary`, `GET /api/performance?period=`,
+`GET /api/holdings`, `GET /api/transactions`, `GET /api/instruments`,
+`GET /api/imports`, `GET /api/settings`, `GET /api/compare?ticker=&period=`,
 `GET /api/benchmark/resolve?q=`, `GET /api/refresh/status`,
 `GET /api/stock/providers`, `GET /api/stock-analysis?ticker=&provider=`,
-`GET /api/stock-pe?ticker=&provider=`, `GET /api/export.csv`, plus `POST`
-routes for import/preview, settings, instrument overrides, refresh, benchmark
-testing and data deletion.
+`GET /api/stock-pe?ticker=&provider=`, `GET /api/export.csv`. Authentication
+`POST` routes are `/api/auth/setup`, `/api/auth/login` and `/api/auth/logout`;
+account routes are `/api/account/password` and `/api/users/{create,unlock,disable,enable,reset-password,delete}` (admin only). Existing `POST` routes cover
+import/preview, settings, instrument overrides, refresh, benchmark testing and
+data deletion.
 
 ## Tests
 
@@ -220,7 +273,9 @@ python3 -m unittest discover -s tests -v
 Coverage includes CSV parsing and deduplication, TWR and external-flow
 handling, valuation modes, FX conversion, split handling, bucket values, risk
 metrics, annual returns, benchmark alignment and currency conversion, ticker
-resolution, chart parsing, FX fallback, and an in-process HTTP API smoke test.
+resolution, chart parsing, FX fallback, authentication/session flows, lockout
+and unlock, administrator user management, per-user database isolation, and an
+in-process HTTP API smoke test.
 
 ## Regenerating the demo
 

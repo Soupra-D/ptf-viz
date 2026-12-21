@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from portfolio import analytics, db, importer, market  # noqa: E402
+from portfolio import analytics, auth, db, importer, market  # noqa: E402
 
 
 def reset_caches() -> None:
@@ -29,16 +29,14 @@ def reset_caches() -> None:
 
 def reset_refresh_state() -> None:
     with market._refresh_lock:
-        market._refresh_state.update({
-            "running": False,
-            "started_at": None,
-            "finished_at": None,
-            "total": 0,
-            "done": 0,
-            "current": None,
-            "errors": [],
-            "message": "",
-        })
+        market._refresh_states.clear()
+
+
+def reset_auth_state() -> None:
+    with auth._init_lock:
+        auth._initialized.clear()
+    with auth._db_lock:
+        auth._initialized_dbs.clear()
 
 
 class TempDbTestCase(unittest.TestCase):
@@ -50,12 +48,14 @@ class TempDbTestCase(unittest.TestCase):
         db.DB_PATH = Path(self._tmpdir.name) / "test.db"
         reset_caches()
         reset_refresh_state()
+        reset_auth_state()
         db.init()
 
     def tearDown(self) -> None:
         db.DB_PATH = self._original_db_path
         reset_caches()
         reset_refresh_state()
+        reset_auth_state()
         self._tmpdir.cleanup()
 
     # -- convenience ----------------------------------------------------

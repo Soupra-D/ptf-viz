@@ -147,6 +147,11 @@ async function api(path, options = {}) {
     opts.headers['Content-Type'] = 'application/json';
   }
   const response = await fetch(path, opts);
+  if (response.status === 401) {
+    const next = location.pathname + location.search + location.hash;
+    location.replace('/login.html?next=' + encodeURIComponent(next));
+    throw new Error('Session expired. Sign in again.');
+  }
   let data = null;
   const text = await response.text();
   try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; }

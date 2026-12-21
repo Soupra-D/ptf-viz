@@ -10,6 +10,7 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -17,7 +18,25 @@ from typing import Any, Iterable, Iterator
 BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "portfolio.db"
 
+_path_override: ContextVar[Path | None] = ContextVar("folio_db_path", default=None)
+
 _write_lock = threading.RLock()
+
+
+def current_path() -> Path:
+    """Path of the portfolio database bound to the current request/user."""
+    return _path_override.get() or DB_PATH
+
+
+@contextmanager
+def using_path(path: Path | str) -> Iterator[Path]:
+    """Temporarily bind this thread/context to another portfolio database."""
+    resolved = Path(path)
+    token = _path_override.set(resolved)
+    try:
+        yield resolved
+    finally:
+        _path_override.reset(token)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS transactions (
@@ -139,8 +158,9 @@ def utcnow() -> str:
 
 
 def connect() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    path = current_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")

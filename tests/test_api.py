@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover
     from support import TempDbTestCase, reset_caches
 
 import app as app_module
-from portfolio import analytics, db, importer, market
+from portfolio import analytics, auth, db, importer, market
 
 
 TODAY = date.today()
@@ -79,6 +79,10 @@ class ApiTest(TempDbTestCase):
         self.base = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+        auth.create("admin", "correct-horse-battery", admin=True)
+        token = auth.login("admin", "correct-horse-battery")
+        self.assertTrue(token)
+        self.cookie = f"{app_module.SESSION_COOKIE}={token}"
 
     def tearDown(self) -> None:
         self.server.shutdown()
@@ -89,9 +93,12 @@ class ApiTest(TempDbTestCase):
         super().tearDown()
 
     # -- HTTP helpers ---------------------------------------------------
-    def call(self, method: str, path: str, body: dict | None = None, raw: bool = False):
+    def call(self, method: str, path: str, body: dict | None = None, raw: bool = False,
+             *, authenticated: bool = True):
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {"Content-Type": "application/json"} if data is not None else {}
+        if authenticated and self.cookie:
+            headers["Cookie"] = self.cookie
         request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=15) as response:

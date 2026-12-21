@@ -17,20 +17,27 @@ import json
 import logging
 import math
 import mimetypes
+import os
 import sys
 import traceback
 import urllib.parse
 from datetime import date, datetime, timezone
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import portfolio
-from portfolio import analytics, db, fundamentals, importer, market
+from portfolio import analytics, auth, db, fundamentals, importer, market
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DEMO_FILE = BASE_DIR / "demo" / "sample_transactions.csv"
+
+SESSION_COOKIE = "folio_session"
+PUBLIC_API_GET = {"/api/health", "/api/auth/status"}
+PUBLIC_API_POST = {"/api/auth/setup", "/api/auth/login", "/api/auth/logout"}
+PUBLIC_STATIC = {"/styles.css", "/account.js"}
 
 log = logging.getLogger("folio")
 
@@ -54,6 +61,22 @@ SCHEMA_COLUMNS = [
 ]
 
 VALID_INCLUDE_CASH = {"auto", "1", "0", "on", "off", "true", "false"}
+
+
+def parse_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def parse_user_id(body: dict) -> int:
+    raw = body.get("user_id", body.get("id"))
+    if raw is None or isinstance(raw, bool):
+        raise ValueError("Missing user_id.")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("Invalid user_id.") from None
 
 
 def sanitize(value: Any) -> Any:
@@ -101,22 +124,93 @@ class FolioHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
         log.debug("%s - %s", self.address_string(), fmt % args)
 
-    def _send(self, status: int, body: bytes, content_type: str, cache: str = "no-store") -> None:
+    def _send(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        cache: str = "no-store",
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        for key, value in extra_headers or []:
+            self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _json(self, payload: Any, status: int = 200) -> None:
+    def _json(
+        self, payload: Any, status: int = 200, extra_headers: list[tuple[str, str]] | None = None
+    ) -> None:
         body = json.dumps(sanitize(payload), ensure_ascii=False, allow_nan=False).encode("utf-8")
-        self._send(status, body, "application/json; charset=utf-8")
+        self._send(status, body, "application/json; charset=utf-8", extra_headers=extra_headers)
 
     def _error(self, message: str, status: int = 400) -> None:
         self._json({"error": message}, status)
+
+    def _redirect(
+        self, location: str, status: int = 302,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        headers = [("Location", location), *(extra_headers or [])]
+        self._send(status, b"", "text/html; charset=utf-8", extra_headers=headers)
+
+    def _cookie_token(self) -> str | None:
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw)
+        except CookieError:
+            return None
+        morsel = cookie.get(SESSION_COOKIE)
+        return morsel.value if morsel else None
+
+    def _cookie_secure(self) -> bool:
+        configured = os.environ.get("FOLIO_COOKIE_SECURE", "").strip().lower()
+        if configured in {"1", "true", "yes", "on"}:
+            return True
+        if configured in {"0", "false", "no", "off"}:
+            return False
+        forwarded = self.headers.get("X-Forwarded-Proto", "")
+        return forwarded.split(",")[0].strip().lower() == "https"
+
+    def _session_cookie_header(self, token: str, max_age: int) -> tuple[str, str]:
+        parts = [
+            f"{SESSION_COOKIE}={token}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            f"Max-Age={int(max_age)}",
+        ]
+        if self._cookie_secure():
+            parts.append("Secure")
+        return ("Set-Cookie", "; ".join(parts))
+
+    def _clear_cookie_header(self) -> tuple[str, str]:
+        parts = [
+            f"{SESSION_COOKIE}=",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            "Max-Age=0",
+            "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        ]
+        if self._cookie_secure():
+            parts.append("Secure")
+        return ("Set-Cookie", "; ".join(parts))
+
+    def _require_admin(self) -> None:
+        user = getattr(self, "_current_user", None)
+        if not user or not user.get("is_admin"):
+            raise PermissionError("Administrator access required.")
 
     def _read_json(self) -> dict:
         try:
@@ -145,11 +239,49 @@ class FolioHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
         try:
-            if parsed.path.startswith("/api/"):
-                self._api_get(parsed.path, self._query())
-            else:
-                self._serve_static(parsed.path)
+            if path.startswith("/api/"):
+                if path in PUBLIC_API_GET:
+                    self._api_public_get(path)
+                    return
+                user = auth.identify(self._cookie_token())
+                if not user:
+                    self._json({"error": "Authentication required."}, 401)
+                    return
+                if user.get("must_change_password") and path != "/api/account":
+                    self._json({"error": "Password change required."}, 403)
+                    return
+                self._current_user = user
+                with auth.user_context(user["id"]):
+                    self._api_get(path, self._query())
+                return
+
+            if path in ("/login", "/login.html"):
+                user = auth.identify(self._cookie_token())
+                if user:
+                    target = "/account.html?must_change=1" if user.get("must_change_password") else "/"
+                    self._redirect(target)
+                    return
+                self._serve_static("/login.html")
+                return
+            if path in PUBLIC_STATIC:
+                self._serve_static(path)
+                return
+
+            user = auth.identify(self._cookie_token())
+            if not user:
+                target = path or "/"
+                if parsed.query:
+                    target += "?" + parsed.query
+                self._redirect("/login.html?next=" + urllib.parse.quote(target, safe=""))
+                return
+            if user.get("must_change_password") and path != "/account.html":
+                self._redirect("/account.html?must_change=1")
+                return
+            self._serve_static(path)
+        except PermissionError as exc:
+            self._error(str(exc), 403)
         except ValueError as exc:
             self._error(str(exc), 400)
         except fundamentals.ProviderError as exc:
@@ -160,9 +292,28 @@ class FolioHandler(BaseHTTPRequestHandler):
             log.error("GET %s failed: %s\n%s", self.path, exc, traceback.format_exc())
             self._error(f"Internal error: {exc}", 500)
 
-    def _api_get(self, path: str, query: dict[str, str]) -> None:
+    def _api_public_get(self, path: str) -> None:
         if path == "/api/health":
             self._json({"ok": True, "version": portfolio.__version__, "time": db.utcnow()})
+            return
+        if path == "/api/auth/status":
+            user = auth.identify(self._cookie_token())
+            self._json({
+                "authenticated": bool(user),
+                "setup_required": not auth.has_users(),
+                "user": user,
+            })
+            return
+        self._error("Not found", 404)
+
+    def _api_get(self, path: str, query: dict[str, str]) -> None:
+        if path == "/api/account":
+            self._json(self._current_user)
+            return
+
+        if path == "/api/users":
+            self._require_admin()
+            self._json({"users": auth.list_users()})
             return
 
         if path == "/api/state":
@@ -345,9 +496,24 @@ class FolioHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
         try:
             body = self._read_json()
-            self._api_post(parsed.path, body)
+            if path in PUBLIC_API_POST:
+                self._api_auth_post(path, body)
+                return
+            user = auth.identify(self._cookie_token())
+            if not user:
+                self._json({"error": "Authentication required."}, 401)
+                return
+            if user.get("must_change_password") and path != "/api/account/password":
+                self._json({"error": "Password change required."}, 403)
+                return
+            self._current_user = user
+            with auth.user_context(user["id"]):
+                self._api_post(path, body)
+        except PermissionError as exc:
+            self._error(str(exc), 403)
         except ValueError as exc:
             self._error(str(exc), 400)
         except BrokenPipeError:
@@ -356,7 +522,118 @@ class FolioHandler(BaseHTTPRequestHandler):
             log.error("POST %s failed: %s\n%s", self.path, exc, traceback.format_exc())
             self._error(f"Internal error: {exc}", 500)
 
+    def _api_auth_post(self, path: str, body: dict) -> None:
+        if path == "/api/auth/setup":
+            if auth.has_users():
+                raise ValueError("Initial setup is already complete.")
+            name = str(body.get("name") or "").strip()
+            password = body.get("password")
+            user = auth.create(name, password, admin=True, only_if_empty=True)
+            token = auth.login(name, password)
+            if not token:
+                raise ValueError("Could not sign in the new account.")
+            auth.ensure_portfolio_db(user["id"])
+            self._json(
+                {"user": auth.identify(token)},
+                extra_headers=[self._session_cookie_header(token, auth.session_ttl())],
+            )
+            return
+
+        if path == "/api/auth/login":
+            name = str(body.get("name") or "").strip()
+            password = body.get("password")
+            token = auth.login(name, password if isinstance(password, str) else "")
+            if not token:
+                self._json({
+                    "error": "Invalid username or password. "
+                             "After 3 failed attempts an administrator must unlock the account.",
+                }, 401)
+                return
+            user = auth.identify(token)
+            if not user:
+                raise ValueError("Could not open the session.")
+            auth.ensure_portfolio_db(user["id"])
+            self._json(
+                {"user": user},
+                extra_headers=[self._session_cookie_header(token, auth.session_ttl())],
+            )
+            return
+
+        if path == "/api/auth/logout":
+            auth.logout(self._cookie_token())
+            self._json({"ok": True}, extra_headers=[self._clear_cookie_header()])
+            return
+
+        self._error("Not found", 404)
+
+    def _api_users_post(self, path: str, body: dict) -> None:
+        if path == "/api/users/create":
+            name = str(body.get("name") or "").strip()
+            password = body.get("password")
+            user = auth.create(name, password, admin=parse_flag(body.get("is_admin")))
+            auth.ensure_portfolio_db(user["id"])
+            self._json({"user": user})
+            return
+
+        if path == "/api/users/unlock":
+            if body.get("user_id") is not None or body.get("id") is not None:
+                user_id = parse_user_id(body)
+            else:
+                name = str(body.get("name") or "").strip()
+                if not name:
+                    raise ValueError("Missing user_id or name.")
+                target = auth.get_user_by_name(name)
+                if not target:
+                    raise ValueError("Unknown username.")
+                user_id = target["id"]
+            self._json({"user": auth.unlock_user(user_id)})
+            return
+
+        if path in ("/api/users/disable", "/api/users/enable"):
+            user_id = parse_user_id(body)
+            user = auth.set_disabled(
+                user_id, path.endswith("/disable"), actor_id=self._current_user["id"]
+            )
+            self._json({"user": user})
+            return
+
+        if path == "/api/users/reset-password":
+            user_id = parse_user_id(body)
+            password = body.get("password")
+            if body.get("confirm") is not None and body.get("confirm") != password:
+                raise ValueError("Passwords do not match.")
+            auth.reset_password(user_id, password)
+            self._json({"ok": True})
+            return
+
+        if path == "/api/users/delete":
+            user_id = parse_user_id(body)
+            auth.delete_user(user_id, actor_id=self._current_user["id"])
+            auth.remove_portfolio_data(user_id)
+            self._json({"ok": True})
+            return
+
+        self._error("Not found", 404)
+
     def _api_post(self, path: str, body: dict) -> None:
+        if path == "/api/account/password":
+            current_password = body.get("current_password")
+            new_password = body.get("new_password")
+            if body.get("confirm") is not None and body.get("confirm") != new_password:
+                raise ValueError("New passwords do not match.")
+            auth.change_password(
+                self._current_user["id"],
+                current_password if isinstance(current_password, str) else "",
+                new_password,
+            )
+            self._json({"ok": True}, extra_headers=[self._clear_cookie_header()])
+            return
+
+        if path.startswith("/api/users/"):
+            self._require_admin()
+            self._api_users_post(path, body)
+            return
+
         if path == "/api/import/preview":
             text = str(body.get("csv") or "")
             if not text.strip():
@@ -478,6 +755,8 @@ class FolioHandler(BaseHTTPRequestHandler):
             path = "/index.html"
         elif path in ("/stock", "/stock/"):
             path = "/stock.html"
+        elif path in ("/account", "/account/"):
+            path = "/account.html"
         relative = urllib.parse.unquote(path).lstrip("/")
         candidate = (STATIC_DIR / relative).resolve()
         try:
@@ -526,6 +805,23 @@ class FolioHandler(BaseHTTPRequestHandler):
 def run(host: str = "127.0.0.1", port: int = 8000) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     db.init()
+    auth.init()
+    try:
+        bootstrap_user = auth.bootstrap_admin_from_env()
+    except ValueError as exc:
+        log.error("Cannot bootstrap administrator from environment: %s", exc)
+        raise SystemExit(1) from None
+    if bootstrap_user:
+        log.warning(
+            "Created initial administrator %r from FOLIO_ADMIN_PASSWORD; "
+            "the password must be changed on first sign-in.",
+            bootstrap_user["name"],
+        )
+    elif os.environ.get("FOLIO_ADMIN_PASSWORD"):
+        log.warning(
+            "FOLIO_ADMIN_PASSWORD is set but accounts already exist; ignoring it. "
+            "Use the Account page or auth.reset_password to change passwords."
+        )
     market.maybe_start_refresh()
     server = ThreadingHTTPServer((host, port), FolioHandler)
     server.daemon_threads = True
