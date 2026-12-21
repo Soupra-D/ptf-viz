@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Quality screen &amp; DCF · Folio</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/vendor/chart.umd.min.js"></script>
+  <script defer src="/stock.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">F</div>
+        <div class="brand-text">
+          <strong>Folio</strong>
+          <span>Portfolio lab</span>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Main">
+        <a href="/stock.html" class="nav-item active">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V9m5 10V5m5 14v-7m5 7V8M3 21h18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Quality &amp; DCF</span>
+        </a>
+        <a href="/#overview" class="nav-item">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6v-9h-6v9Zm0-16v5h6V4h-6Z"/></svg>
+          <span>Overview</span>
+        </a>
+        <a href="/#compare" class="nav-item">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9m7 10V5m7 14v-7M3 21h18M3 7l5-4 5 5 5-6 3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Compare</span>
+        </a>
+        <a href="/#holdings" class="nav-item">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v4H3V6Zm0 8h18v4H3v-4Zm3-6h.01M6 14h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <span>Holdings</span>
+        </a>
+        <a href="/#activity" class="nav-item">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <span>Activity</span>
+        </a>
+        <a href="/#import" class="nav-item">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Import</span>
+        </a>
+        <a href="/#settings" class="nav-item">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm8-3 2-1-2-1-.5-1.5-1.5-.5-1-2-1 2-1.5.5-.5 1.5-2 1 2 1 .5 1.5 1.5.5 1 2 1-2 1.5-.5.5-1.5 2-1-2-1Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+          <span>Settings</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="refresh-box">
+          <div class="refresh-dot"></div>
+          <div>
+            <strong>Free fundamentals</strong>
+            <span>SEC, Yahoo, EODHD, Alpha Vantage, FMP</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1>Quality screen &amp; DCF</h1>
+          <p>Six Graham-style quality indicators from free fundamentals APIs</p>
+        </div>
+        <div class="top-actions">
+          <span class="pill accent" id="sourcePill" hidden>—</span>
+        </div>
+      </header>
+
+      <section class="card stock-search-card">
+        <form id="lookup" class="stock-form">
+          <label class="field stock-ticker-field">
+            <span>Ticker</span>
+            <input id="ticker" placeholder="e.g. MSFT, AAPL, CW8:EPA" autocomplete="off" required>
+          </label>
+          <label class="field stock-provider-field">
+            <span>Data source</span>
+            <select id="provider"></select>
+          </label>
+          <button class="btn primary" type="submit">Analyse</button>
+        </form>
+        <p id="providerNote" class="muted stock-provider-note"></p>
+        <p id="status" class="stock-status" role="status"></p>
+        <div id="cachePrompt" class="cache-prompt" hidden>
+          <div class="cache-prompt-text">
+            <strong>Cached data available</strong>
+            <p id="cacheUpdated" class="muted"></p>
+          </div>
+          <div class="cache-actions">
+            <button type="button" class="btn ghost" id="useCachedBtn">Use cached data</button>
+            <button type="button" class="btn primary" id="updateDataBtn">Update data</button>
+          </div>
+        </div>
+      </section>
+
+      <div id="warnings" class="warnings"></div>
+
+      <section id="results" hidden>
+        <div class="card stock-hero">
+          <div>
+            <span class="hero-label">Company</span>
+            <h2 id="company">—</h2>
+            <p class="muted" id="companyMeta"></p>
+          </div>
+          <div class="stock-hero-side">
+            <div class="hero-stat">
+              <span>Latest fiscal year</span>
+              <strong id="latestYear">—</strong>
+            </div>
+            <div class="hero-stat">
+              <span>Reporting currency</span>
+              <strong id="currency">—</strong>
+            </div>
+          </div>
+        </div>
+
+        <section class="quality-grid" id="stockTiles" aria-label="Quality indicators"></section>
+
+        <div class="card-head stock-chart-head">
+          <div>
+            <h2>Indicator history</h2>
+            <p class="muted">Annual statements behind each quality criterion.</p>
+          </div>
+          <label class="field inline-field">
+            <span>Chart window</span>
+            <select id="chartWindow">
+              <option value="10">10 years</option>
+              <option value="20">20 years</option>
+              <option value="0">Since always</option>
+            </select>
+          </label>
+        </div>
+
+        <section class="stock-chart-grid" id="charts">
+          <article class="card chart-card stock-chart-card">
+            <div class="stock-chart-title">
+              <h3>Revenue</h3>
+              <div class="cagr-badges" id="cagrRevenue"></div>
+            </div>
+            <div class="chart-wrap"><canvas id="revenueChart"></canvas></div>
+          </article>
+
+          <article class="card chart-card stock-chart-card">
+            <div class="stock-chart-title">
+              <h3>Free cash flow &amp; SBC</h3>
+              <div class="cagr-badges" id="cagrFcf"></div>
+            </div>
+            <div class="chart-wrap"><canvas id="fcfChart"></canvas></div>
+          </article>
+
+          <article class="card chart-card stock-chart-card">
+            <div class="stock-chart-title">
+              <h3>Free cash flow per share</h3>
+              <div class="cagr-badges" id="cagrFcfPerShare"></div>
+            </div>
+            <div class="chart-wrap"><canvas id="fcfPerShareChart"></canvas></div>
+          </article>
+
+          <article class="card chart-card stock-chart-card">
+            <div class="stock-chart-title">
+              <h3>Super ROIC</h3>
+              <div class="cagr-badges"><span class="cagr-badge">Target &gt; 15%</span></div>
+            </div>
+            <div class="chart-wrap"><canvas id="roicChart"></canvas></div>
+          </article>
+
+          <article class="card chart-card stock-chart-card">
+            <div class="stock-chart-title">
+              <h3>Net debt / free cash flow</h3>
+              <div class="cagr-badges"><span class="cagr-badge">Target &lt; 3×</span></div>
+            </div>
+            <div class="chart-wrap"><canvas id="netDebtFcfChart"></canvas></div>
+          </article>
+
+          <article class="card chart-card stock-chart-card">
+            <div class="stock-chart-title">
+              <h3>Share count change</h3>
+              <div class="cagr-badges"><span class="cagr-badge">Target ≤ 0%</span></div>
+            </div>
+            <div class="chart-wrap"><canvas id="shareChangeChart"></canvas></div>
+          </article>
+
+          <article class="card chart-card stock-chart-card">
+            <div class="stock-chart-title">
+              <h3>Free cash flow margin</h3>
+              <div class="cagr-badges"><span class="cagr-badge">Target &gt; 10%</span></div>
+            </div>
+            <div class="chart-wrap"><canvas id="fcfMarginChart"></canvas></div>
+          </article>
+
+          <article class="card chart-card stock-chart-card">
+            <div class="stock-chart-title">
+              <h3>Gross margin</h3>
+              <div class="cagr-badges"><span class="cagr-badge">Extra context</span></div>
+            </div>
+            <div class="chart-wrap"><canvas id="grossMarginChart"></canvas></div>
+          </article>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Annual indicator detail</h2>
+              <p class="muted">Last five fiscal years and the summary used in the tiles.</p>
+            </div>
+          </div>
+          <div class="table-wrap"><table class="data" id="metrics"></table></div>
+        </section>
+
+        <section class="card dcf-card">
+          <div class="card-head">
+            <div>
+              <h2>DCF projection</h2>
+              <p class="muted">Five-year free cash flow projection with a terminal value. Latest reported FCF is the base.</p>
+            </div>
+          </div>
+          <div class="stock-form dcf-form">
+            <label class="field">
+              <span>FCF history window</span>
+              <select id="fcfWindow">
+                <option value="5">5 years</option>
+                <option value="10" selected>10 years</option>
+                <option value="20">20 years</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>FCF growth (%)</span>
+              <input id="growth" type="number" value="10" step="0.5" min="-99">
+            </label>
+            <label class="field">
+              <span>Discount rate (%)</span>
+              <input id="discount" type="number" value="10" step="0.5" min="0.1">
+            </label>
+            <label class="field">
+              <span>Terminal growth (%)</span>
+              <input id="terminal" type="number" value="2" step="0.25" min="-5">
+            </label>
+          </div>
+          <p id="fcfCoverage" class="muted" style="margin-bottom:10px"></p>
+          <div id="fcfPlot" class="chart-wrap tall" hidden><canvas id="projectionChart"></canvas></div>
+          <output id="valuation" class="dcf-output"></output>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Historical P/E</h2>
+              <p class="muted">Price near the 10-K filing date divided by reported diluted EPS (SEC source).</p>
+            </div>
+          </div>
+          <p id="peStatus" class="muted"></p>
+          <div id="pePlot" class="chart-wrap" hidden><canvas id="peChart"></canvas></div>
+        </section>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

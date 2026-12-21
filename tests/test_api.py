@@ -165,6 +165,91 @@ class ApiTest(TempDbTestCase):
         status, body, _ = self.call("GET", "/..%2fapp.py", raw=True)
         self.assertEqual(status, 403)
 
+    def test_stock_quality_endpoints_and_page(self) -> None:
+        status, body, headers = self.call("GET", "/stock", raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["Content-Type"])
+        self.assertIn(b"stock.js", body)
+
+        status, providers, _ = self.call("GET", "/api/stock/providers")
+        self.assertEqual(status, 200)
+        self.assertEqual(providers["default"], "sec")
+        self.assertIn("sec", [item["id"] for item in providers["providers"]])
+
+        analysis = {"name": "Microsoft", "ticker": "MSFT", "source": "sec",
+                    "summary": {"revenue_growth": 12.5}, "years": [], "history": []}
+        years = [{"end": "2024-12-31", "pe": 25.0}]
+        with mock.patch.object(app_module.fundamentals, "lookup", return_value=analysis) as lookup, \
+                mock.patch.object(app_module.fundamentals, "pe_history", return_value=years):
+            status, data, _ = self.call(
+                "GET", "/api/stock-analysis?ticker=MSFT&provider=sec")
+            self.assertEqual(status, 200)
+            self.assertEqual(data["name"], "Microsoft")
+            lookup.assert_called_once_with("MSFT", "sec")
+            status, data, _ = self.call(
+                "GET", "/api/stock-pe?ticker=MSFT&provider=sec")
+            self.assertEqual(status, 200)
+            self.assertEqual(data[0]["pe"], 25.0)
+
+        status, data, _ = self.call("GET", "/api/stock-analysis?ticker=")
+        self.assertEqual(status, 400)
+        self.assertIn("Missing ticker", data["error"])
+
+        with mock.patch.object(
+                app_module.fundamentals, "lookup",
+                side_effect=app_module.fundamentals.ProviderError("No provider key")):
+            status, data, _ = self.call(
+                "GET", "/api/stock-analysis?ticker=MSFT&provider=alphavantage")
+            self.assertEqual(status, 502)
+            self.assertEqual(data["error"], "No provider key")
+
+    def test_stock_analysis_cache_prompt_and_refresh(self) -> None:
+        first = {"name": "Apple Old", "ticker": "AAPL", "source": "alphavantage",
+                 "summary": {"revenue_growth": 8.0}, "years": [], "history": [],
+                 "earnings": {"2024-09-30": {"filed": "2024-11-01", "eps": 6.0}}}
+        updated = {**first, "name": "Apple New", "summary": {"revenue_growth": 9.0}}
+        with mock.patch.object(
+                app_module.fundamentals, "lookup", side_effect=[first, updated]) as lookup, \
+                mock.patch.object(app_module.fundamentals, "pe_history", return_value=[]) as pe:
+            status, data, _ = self.call(
+                "GET", "/api/stock-analysis?ticker=AAPL&provider=alphavantage")
+            self.assertEqual(status, 200)
+            self.assertFalse(data["cached"])
+            self.assertTrue(data["updated_at"])
+            self.assertEqual(data["name"], "Apple Old")
+            lookup.assert_called_once_with("AAPL", "alphavantage")
+
+            status, data, _ = self.call(
+                "GET", "/api/stock-analysis?ticker=AAPL&provider=alphavantage")
+            self.assertEqual(status, 200)
+            self.assertTrue(data["cached"])
+            self.assertEqual(data["name"], "Apple Old")
+            self.assertTrue(data["updated_at"])
+            self.assertEqual(lookup.call_count, 1)
+
+            status, data, _ = self.call(
+                "GET", "/api/stock-analysis?ticker=AAPL&provider=alphavantage&refresh=1")
+            self.assertEqual(status, 200)
+            self.assertFalse(data["cached"])
+            self.assertEqual(data["name"], "Apple New")
+            lookup.assert_called_with("AAPL", "alphavantage", force=True)
+
+            status, data, _ = self.call(
+                "GET", "/api/stock-analysis?ticker=AAPL&provider=alphavantage")
+            self.assertEqual(status, 200)
+            self.assertTrue(data["cached"])
+            self.assertEqual(data["name"], "Apple New")
+
+            status, data, _ = self.call(
+                "GET", "/api/stock-pe?ticker=AAPL&provider=alphavantage")
+            self.assertEqual(status, 200)
+            self.assertEqual(data, [])
+            self.assertEqual(pe.call_args.kwargs["analysis"]["name"], "Apple New")
+
+        status, data, _ = self.call(
+            "GET", "/api/stock-analysis?ticker=AAPL&provider=nope")
+        self.assertEqual(status, 400)
+
     def test_empty_state_and_validation_errors(self) -> None:
         status, state, _ = self.call("GET", "/api/state")
         self.assertEqual(status, 200)

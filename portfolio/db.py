@@ -113,6 +113,14 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+CREATE TABLE IF NOT EXISTS fundamental_cache (
+    provider TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (provider, ticker)
+);
 """
 
 DEFAULT_META = {
@@ -201,6 +209,59 @@ def bump_version() -> int:
             (str(new),),
         )
     return new
+
+
+# ---------------------------------------------------------------------------
+# Fundamental data cache
+# ---------------------------------------------------------------------------
+
+
+def get_fundamental_cache(provider: str, ticker: str) -> dict | None:
+    """Return the stored analysis payload and its timestamp, if present."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT payload, updated_at FROM fundamental_cache WHERE provider = ? AND ticker = ?",
+            (provider, ticker),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        payload = json.loads(row["payload"])
+    except (TypeError, ValueError):
+        return None
+    return {"payload": payload, "updated_at": row["updated_at"]}
+
+
+def put_fundamental_cache(
+    provider: str, ticker: str, payload: dict, updated_at: str | None = None
+) -> str:
+    """Insert or replace a cached analysis payload; return its timestamp."""
+    timestamp = updated_at or utcnow()
+    with _write_lock, db() as conn:
+        conn.execute(
+            "INSERT INTO fundamental_cache(provider, ticker, payload, updated_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(provider, ticker) DO UPDATE SET "
+            "payload = excluded.payload, updated_at = excluded.updated_at",
+            (provider, ticker, json.dumps(payload, ensure_ascii=False), timestamp),
+        )
+    return timestamp
+
+
+def delete_fundamental_cache(provider: str | None = None, ticker: str | None = None) -> None:
+    clauses = []
+    values: list[str] = []
+    if provider is not None:
+        clauses.append("provider = ?")
+        values.append(provider)
+    if ticker is not None:
+        clauses.append("ticker = ?")
+        values.append(ticker)
+    sql = "DELETE FROM fundamental_cache"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    with _write_lock, db() as conn:
+        conn.execute(sql, values)
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +530,7 @@ def get_batches(limit: int = 20) -> list[dict]:
 
 def delete_all_data() -> None:
     with _write_lock, db() as conn:
-        for table in ("transactions", "prices", "splits", "fx_rates", "instruments", "import_batches"):
+        for table in ("transactions", "prices", "splits", "fx_rates", "instruments", "import_batches", "fundamental_cache"):
             conn.execute(f"DELETE FROM {table}")
         conn.execute("DELETE FROM sqlite_sequence")
     bump_version()
