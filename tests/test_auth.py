@@ -83,6 +83,7 @@ class AuthModuleTest(TempDbTestCase):
         self.assertTrue(user["is_admin"])
         self.assertEqual(user["name"], "admin")
         self.assertFalse(user["locked"])
+        self.assertFalse(user["must_change_password"])
         self.assertTrue(auth.login("admin", ADMIN_PASSWORD))
 
     def test_refresh_worker_uses_requested_isolated_database(self) -> None:
@@ -98,6 +99,58 @@ class AuthModuleTest(TempDbTestCase):
         with db.using_path(alice_path):
             status = market.get_refresh_status()
         self.assertEqual(status["message"], "No transactions to refresh")
+
+    def test_env_bootstrap_creates_admin_once_and_requires_password_change(self) -> None:
+        with mock.patch.dict(os.environ, {
+            "FOLIO_ADMIN_USERNAME": "root",
+            "FOLIO_ADMIN_PASSWORD": "bootstrap-admin-password",
+        }):
+            created = auth.bootstrap_admin_from_env()
+            self.assertIsNotNone(created)
+            self.assertEqual(created["name"], "root")
+            self.assertTrue(created["is_admin"])
+            self.assertTrue(created["must_change_password"])
+            self.assertIsNone(auth.bootstrap_admin_from_env())
+            self.assertEqual(auth.count_users(), 1)
+
+            token = auth.login("root", "bootstrap-admin-password")
+            self.assertTrue(token)
+            session = auth.identify(token)
+            self.assertTrue(session["must_change_password"])
+
+            # Existing accounts are not touched by the environment again.
+            with mock.patch.dict(os.environ, {"FOLIO_ADMIN_PASSWORD": "another-admin-password"}):
+                self.assertIsNone(auth.bootstrap_admin_from_env())
+            self.assertIsNone(auth.login("root", "another-admin-password"))
+            self.assertTrue(auth.login("root", "bootstrap-admin-password"))
+
+            auth.change_password(session["id"], "bootstrap-admin-password", "changed-admin-password")
+            self.assertFalse(auth.get_user(session["id"])["must_change_password"])
+            self.assertIsNone(auth.identify(token))
+            self.assertTrue(auth.login("root", "changed-admin-password"))
+
+    def test_env_bootstrap_validation_and_defaults(self) -> None:
+        with mock.patch.dict(os.environ):
+            os.environ.pop("FOLIO_ADMIN_PASSWORD", None)
+            os.environ.pop("FOLIO_ADMIN_USERNAME", None)
+            self.assertIsNone(auth.bootstrap_admin_from_env())
+
+        with mock.patch.dict(os.environ, {
+            "FOLIO_ADMIN_PASSWORD": "change-me-before-deploying",
+        }):
+            with self.assertRaises(ValueError):
+                auth.bootstrap_admin_from_env()
+
+        with mock.patch.dict(os.environ, {"FOLIO_ADMIN_PASSWORD": "short"}):
+            with self.assertRaises(ValueError):
+                auth.bootstrap_admin_from_env()
+
+        with mock.patch.dict(os.environ, {"FOLIO_ADMIN_PASSWORD": "env-admin-password"}):
+            os.environ.pop("FOLIO_ADMIN_USERNAME", None)
+            created = auth.bootstrap_admin_from_env()
+        self.assertIsNotNone(created)
+        self.assertEqual(created["name"], "admin")
+        self.assertTrue(created["must_change_password"])
 
     def test_validation_lockout_unlock_reset_and_change_password(self) -> None:
         with self.assertRaises(ValueError):
@@ -448,6 +501,82 @@ class AuthApiTest(TempDbTestCase):
         self.assertEqual(status, 200, data)
         self.assertFalse(auth.portfolio_path(alice["id"]).exists())
         self.assertEqual(self.login(self.client(), "alice", "final-alice-password")[0], 401)
+
+    def test_env_bootstrap_admin_must_change_password_before_access(self) -> None:
+        with mock.patch.dict(os.environ, {"FOLIO_ADMIN_PASSWORD": ADMIN_PASSWORD}):
+            created = auth.bootstrap_admin_from_env()
+        self.assertTrue(created["must_change_password"])
+
+        client = self.client()
+        status, data, headers = self.login(client, "admin", ADMIN_PASSWORD)
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["user"]["must_change_password"])
+        self.assertIn("HttpOnly", headers.get("Set-Cookie", ""))
+
+        status, _, headers = self.call(client, "GET", "/")
+        self.assertEqual(status, 302)
+        self.assertEqual(headers["Location"], "/account.html?must_change=1")
+        status, _, headers = self.call(client, "GET", "/stock.html")
+        self.assertEqual(status, 302)
+        self.assertEqual(headers["Location"], "/account.html?must_change=1")
+        status, _, headers = self.call(client, "GET", "/login.html")
+        self.assertEqual(status, 302)
+        self.assertEqual(headers["Location"], "/account.html?must_change=1")
+
+        status, body, _ = self.call(client, "GET", "/account.html")
+        self.assertEqual(status, 200)
+        self.assertIn('id="passwordForm"', body)
+        status, data, _ = self.call(client, "GET", "/api/account")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["must_change_password"])
+        status, data, _ = self.call(client, "GET", "/api/state")
+        self.assertEqual(status, 403)
+        self.assertEqual(data["error"], "Password change required.")
+        status, data, _ = self.call(client, "GET", "/api/users")
+        self.assertEqual(status, 403)
+        self.assertEqual(data["error"], "Password change required.")
+        status, data, _ = self.call(client, "POST", "/api/import/preview", {"csv": "x"})
+        self.assertEqual(status, 403)
+        self.assertEqual(data["error"], "Password change required.")
+
+        status, data, _ = self.call(client, "POST", "/api/account/password", {
+            "current_password": "wrong-password-123",
+            "new_password": "brand-new-admin-password",
+            "confirm": "brand-new-admin-password",
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("Current password", data["error"])
+        status, data, _ = self.call(client, "GET", "/api/state")
+        self.assertEqual(status, 403)
+
+        status, data, _ = self.call(client, "POST", "/api/account/password", {
+            "current_password": ADMIN_PASSWORD,
+            "new_password": ADMIN_PASSWORD,
+            "confirm": ADMIN_PASSWORD,
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("differ", data["error"])
+        status, data, _ = self.call(client, "GET", "/api/state")
+        self.assertEqual(status, 403)
+
+        status, data, headers = self.call(client, "POST", "/api/account/password", {
+            "current_password": ADMIN_PASSWORD,
+            "new_password": "brand-new-admin-password",
+            "confirm": "brand-new-admin-password",
+        })
+        self.assertEqual(status, 200, data)
+        self.assertIn("Max-Age=0", headers.get("Set-Cookie", ""))
+        self.assertEqual(self.call(client, "GET", "/api/account")[0], 401)
+        self.assertEqual(self.login(self.client(), "admin", ADMIN_PASSWORD)[0], 401)
+
+        fresh = self.client()
+        status, data, _ = self.login(fresh, "admin", "brand-new-admin-password")
+        self.assertEqual(status, 200, data)
+        self.assertFalse(data["user"]["must_change_password"])
+        status, _, _ = self.call(fresh, "GET", "/api/state")
+        self.assertEqual(status, 200)
+        body = self.call(fresh, "GET", "/account.html")[1]
+        self.assertIn('id="passwordForm"', body)
 
     def test_each_user_has_an_isolated_portfolio_database(self) -> None:
         admin = self.client()

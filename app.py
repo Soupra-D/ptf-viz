@@ -249,14 +249,19 @@ class FolioHandler(BaseHTTPRequestHandler):
                 if not user:
                     self._json({"error": "Authentication required."}, 401)
                     return
+                if user.get("must_change_password") and path != "/api/account":
+                    self._json({"error": "Password change required."}, 403)
+                    return
                 self._current_user = user
                 with auth.user_context(user["id"]):
                     self._api_get(path, self._query())
                 return
 
             if path in ("/login", "/login.html"):
-                if auth.identify(self._cookie_token()):
-                    self._redirect("/")
+                user = auth.identify(self._cookie_token())
+                if user:
+                    target = "/account.html?must_change=1" if user.get("must_change_password") else "/"
+                    self._redirect(target)
                     return
                 self._serve_static("/login.html")
                 return
@@ -270,6 +275,9 @@ class FolioHandler(BaseHTTPRequestHandler):
                 if parsed.query:
                     target += "?" + parsed.query
                 self._redirect("/login.html?next=" + urllib.parse.quote(target, safe=""))
+                return
+            if user.get("must_change_password") and path != "/account.html":
+                self._redirect("/account.html?must_change=1")
                 return
             self._serve_static(path)
         except PermissionError as exc:
@@ -497,6 +505,9 @@ class FolioHandler(BaseHTTPRequestHandler):
             user = auth.identify(self._cookie_token())
             if not user:
                 self._json({"error": "Authentication required."}, 401)
+                return
+            if user.get("must_change_password") and path != "/api/account/password":
+                self._json({"error": "Password change required."}, 403)
                 return
             self._current_user = user
             with auth.user_context(user["id"]):
@@ -744,6 +755,8 @@ class FolioHandler(BaseHTTPRequestHandler):
             path = "/index.html"
         elif path in ("/stock", "/stock/"):
             path = "/stock.html"
+        elif path in ("/account", "/account/"):
+            path = "/account.html"
         relative = urllib.parse.unquote(path).lstrip("/")
         candidate = (STATIC_DIR / relative).resolve()
         try:
@@ -793,6 +806,22 @@ def run(host: str = "127.0.0.1", port: int = 8000) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     db.init()
     auth.init()
+    try:
+        bootstrap_user = auth.bootstrap_admin_from_env()
+    except ValueError as exc:
+        log.error("Cannot bootstrap administrator from environment: %s", exc)
+        raise SystemExit(1) from None
+    if bootstrap_user:
+        log.warning(
+            "Created initial administrator %r from FOLIO_ADMIN_PASSWORD; "
+            "the password must be changed on first sign-in.",
+            bootstrap_user["name"],
+        )
+    elif os.environ.get("FOLIO_ADMIN_PASSWORD"):
+        log.warning(
+            "FOLIO_ADMIN_PASSWORD is set but accounts already exist; ignoring it. "
+            "Use the Account page or auth.reset_password to change passwords."
+        )
     market.maybe_start_refresh()
     server = ThreadingHTTPServer((host, port), FolioHandler)
     server.daemon_threads = True

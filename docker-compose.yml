@@ -11,6 +11,13 @@ services:
       - portfolio_data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
+      # First-boot administrator; the password must be changed on first sign-in.
+      - FOLIO_ADMIN_USERNAME=${FOLIO_ADMIN_USERNAME:-admin}
+      - "FOLIO_ADMIN_PASSWORD=${FOLIO_ADMIN_PASSWORD:?Set FOLIO_ADMIN_PASSWORD in .env or the environment (minimum 12 characters)}"
+      # Enable when Folio is served over HTTPS (or X-Forwarded-Proto: https is set):
+      # - FOLIO_COOKIE_SECURE=1
+      # Optional session lifetime in seconds (300–7776000, default 7 days):
+      # - FOLIO_SESSION_TTL=604800
 
 volumes:
   portfolio_data:

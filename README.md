@@ -73,8 +73,14 @@ a user's data (or use **Delete all data** in Settings) to start over.
 
 - **First-run setup.** `data/accounts.sqlite3` stores accounts and sessions.
   When it has no users, the sign-in page asks for a username and a password of
-  at least 12 characters and creates the first administrator. User 1 is bound
-  to `data/portfolio.db` for backwards compatibility with existing installs;
+  at least 12 characters and creates the first administrator. For Docker and
+  automated deployments, set `FOLIO_ADMIN_PASSWORD` (and optionally
+  `FOLIO_ADMIN_USERNAME`, default `admin`) before first start to bootstrap the
+  first administrator. Passwords must be at least 12 characters, and known
+  placeholder values are rejected. Existing accounts are never modified by
+  these variables. The bootstrap account must choose a new password on first
+  sign-in before any other page or API is available. User 1 is bound to
+  `data/portfolio.db` for backwards compatibility with existing installs;
   additional users get isolated `data/users/user-<id>.db` databases.
 - **Sessions.** Login issues a random token in an `HttpOnly`, `SameSite=Lax`
   cookie. Only its SHA-256 digest is stored in SQLite. The default lifetime is
@@ -85,7 +91,8 @@ a user's data (or use **Delete all data** in Settings) to start over.
 - **Passwords and lockout.** Passwords are hashed with `scrypt` and a random
   per-user salt. Three failed logins lock the account and revoke its sessions
   until an administrator clicks **Unlock**. Changing or resetting a password
-  revokes sessions for that account.
+  revokes sessions for that account. The new password must differ from the
+  current one when changing it yourself.
 - **User administration.** Open **Account** from the top bar. Administrators
   can create users (optionally administrators), unlock locked accounts,
   disable/enable accounts, reset passwords and delete non-primary users and
@@ -96,9 +103,12 @@ a user's data (or use **Delete all data** in Settings) to start over.
   `X-Forwarded-Proto: https`, bind Folio behind the proxy, and persist the
   whole `data/` directory (accounts plus every user's portfolio database).
   Back up `data/accounts.sqlite3` together with `data/portfolio.db` and
-  `data/users/`. To reset all accounts on a local install, stop Folio and
-  remove `data/accounts.sqlite3`; the next setup creates a fresh administrator
-  attached to `data/portfolio.db`.
+  `data/users/`. `FOLIO_ADMIN_PASSWORD` is a one-time bootstrap secret: after
+  the forced password change it is ignored on later restarts. For Docker
+  Compose, copy `.env.example` to `.env` and replace the placeholder before
+  deploying. To reset all accounts on an install, stop Folio and remove
+  `data/accounts.sqlite3`; the next startup or setup page creates a fresh
+  administrator attached to `data/portfolio.db`.
 
 ## How the numbers work
 

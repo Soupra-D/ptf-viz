@@ -26,6 +26,11 @@ MIN_PASSWORD = 12
 MAX_PASSWORD = 256
 MAX_FAILURES = 3
 DEFAULT_SESSION_TTL = 7 * 24 * 3600
+PLACEHOLDER_ADMIN_PASSWORDS = {
+    "change-me-before-deploying",
+    "replace-with-a-strong-password",
+    "choose-a-long-password",
+}
 
 _initialized: set[Path] = set()
 _initialized_dbs: set[Path] = set()
@@ -69,6 +74,7 @@ def init() -> None:
                     failures INTEGER NOT NULL DEFAULT 0,
                     is_admin INTEGER NOT NULL DEFAULT 0,
                     disabled INTEGER NOT NULL DEFAULT 0,
+                    must_change_password INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL DEFAULT '',
                     last_login TEXT
                 );
@@ -85,6 +91,7 @@ def init() -> None:
                 "failures": "INTEGER NOT NULL DEFAULT 0",
                 "is_admin": "INTEGER NOT NULL DEFAULT 0",
                 "disabled": "INTEGER NOT NULL DEFAULT 0",
+                "must_change_password": "INTEGER NOT NULL DEFAULT 0",
                 "created_at": "TEXT NOT NULL DEFAULT ''",
                 "last_login": "TEXT",
             }
@@ -133,6 +140,7 @@ def _public_user(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "name": row["name"],
         "is_admin": bool(row["is_admin"]),
         "disabled": bool(row["disabled"]),
+        "must_change_password": bool(row["must_change_password"]),
         "locked": int(row["failures"] or 0) >= MAX_FAILURES,
         "created_at": row["created_at"] or "",
         "last_login": row["last_login"],
@@ -189,6 +197,7 @@ def create(
     admin: bool | None = None,
     *,
     only_if_empty: bool = False,
+    must_change_password: bool = False,
 ) -> dict[str, Any]:
     init()
     name = _validate_name(name)
@@ -203,13 +212,48 @@ def create(
             admin = first
         try:
             cur = conn.execute(
-                "INSERT INTO users(name, salt, password, is_admin, created_at) VALUES (?, ?, ?, ?, ?)",
-                (name, salt, derive(password, salt), 1 if admin else 0, db.utcnow()),
+                "INSERT INTO users(name, salt, password, is_admin, created_at, must_change_password) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    name, salt, derive(password, salt), 1 if admin else 0, db.utcnow(),
+                    1 if must_change_password else 0,
+                ),
             )
         except sqlite3.IntegrityError:
             raise ValueError("Username already exists.") from None
         row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
     return _public_user(row)
+
+
+def bootstrap_admin_from_env() -> dict[str, Any] | None:
+    """Create the first administrator from deployment environment variables.
+
+    ``FOLIO_ADMIN_PASSWORD`` is required for bootstrap; ``FOLIO_ADMIN_USERNAME``
+    defaults to ``admin``. Existing accounts are never modified by the
+    environment, and the bootstrap account must change its password on first
+    sign-in.
+    """
+    password = os.environ.get("FOLIO_ADMIN_PASSWORD", "")
+    if not password:
+        return None
+    if password.strip().lower() in PLACEHOLDER_ADMIN_PASSWORDS:
+        raise ValueError("FOLIO_ADMIN_PASSWORD is still a placeholder; set a unique password.")
+    init()
+    if has_users():
+        return None
+    name = (os.environ.get("FOLIO_ADMIN_USERNAME") or "admin").strip()
+    try:
+        return create(
+            name,
+            password,
+            admin=True,
+            only_if_empty=True,
+            must_change_password=True,
+        )
+    except ValueError as exc:
+        if str(exc) == "Initial setup is already complete.":
+            return None
+        raise
 
 
 def login(name: str, password: str) -> str | None:
@@ -354,7 +398,8 @@ def reset_password(user_id: int, password: str) -> None:
     with store() as conn:
         conn.execute("BEGIN IMMEDIATE")
         cur = conn.execute(
-            "UPDATE users SET salt = ?, password = ?, failures = 0 WHERE id = ?",
+            "UPDATE users SET salt = ?, password = ?, failures = 0, "
+            "must_change_password = 0 WHERE id = ?",
             (salt, derive(password, salt), int(user_id)),
         )
         if not cur.rowcount:
@@ -376,9 +421,12 @@ def change_password(user_id: int, current_password: str, new_password: str) -> N
             or not secrets.compare_digest(derive(current_password, user["salt"]), user["password"])
         ):
             raise ValueError("Current password is incorrect.")
+        if new_password == current_password:
+            raise ValueError("New password must differ from the current password.")
         salt = secrets.token_bytes(16)
         conn.execute(
-            "UPDATE users SET salt = ?, password = ?, failures = 0 WHERE id = ?",
+            "UPDATE users SET salt = ?, password = ?, failures = 0, "
+            "must_change_password = 0 WHERE id = ?",
             (salt, derive(new_password, salt), int(user_id)),
         )
         conn.execute("DELETE FROM sessions WHERE user = ?", (int(user_id),))

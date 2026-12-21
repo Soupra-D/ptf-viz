@@ -41,6 +41,9 @@ services:
       - portfolio_data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
+      # First-boot administrator; the password must be changed on first sign-in.
+      - FOLIO_ADMIN_USERNAME=${FOLIO_ADMIN_USERNAME:-admin}
+      - "FOLIO_ADMIN_PASSWORD=${FOLIO_ADMIN_PASSWORD:?Set FOLIO_ADMIN_PASSWORD in .env or the environment (minimum 12 characters)}"
       # Enable when Folio is served over HTTPS (or X-Forwarded-Proto: https is set):
       # - FOLIO_COOKIE_SECURE=1
       # Optional session lifetime in seconds (300–7776000, default 7 days):
@@ -53,6 +56,11 @@ volumes:
 > **Note on Building inside Portainer:**  
 > If your Portainer instance pulls directly from a Git repository or local folder build context, ensure the Dockerfile is present. If you prefer to push a pre-built image to a container registry (like Docker Hub or a private registry), replace the `build: .` block with `image: your-registry/portfolio:latest`.
 
+Before deploying, supply the initial administrator password:
+- For `docker compose` locally, copy `.env.example` to `.env` and replace `FOLIO_ADMIN_PASSWORD` with a unique password of at least 12 characters. The `.env` file is already ignored by git.
+- For Portainer, add `FOLIO_ADMIN_PASSWORD` (and optionally `FOLIO_ADMIN_USERNAME`, default `admin`) in the stack's **Environment variables** section.
+- Compose refuses to start without `FOLIO_ADMIN_PASSWORD`. Folio rejects the example placeholder password and requires the new administrator to change the password on first sign-in.
+
 8. Scroll down and click **Deploy the stack**.
 
 ---
@@ -62,7 +70,9 @@ volumes:
 Once the stack is successfully deployed and running:
 - Open your browser and go to:  
   👉 **`http://192.168.1.111:8000`** (or replace with your Proxmox node/VM IP if Portainer proxies it differently).
-- On first load, create the initial administrator on the sign-in page. The first account keeps `data/portfolio.db`; additional users created from **Account → Users** receive isolated databases under `data/users/`.
+- Sign in with the bootstrap administrator username (`FOLIO_ADMIN_USERNAME`, default `admin`) and `FOLIO_ADMIN_PASSWORD`.
+- Folio immediately redirects you to **Account → Change password**. Choose a new password before using any other page; the initial password cannot be reused. After the change you are signed out, so sign in again with the new password.
+- The bootstrap variables are only used when `data/accounts.sqlite3` has no users. After the first sign-in and password change they are ignored on later restarts. The first account keeps `data/portfolio.db`; additional users created from **Account → Users** receive isolated databases under `data/users/`.
 - Go to **Import** to upload your transactions CSV, or click **Load demo portfolio** to test right away.
 - All account records, sessions and per-user portfolio databases are persisted via the Docker volume `portfolio_data` (`/app/data`).
 
@@ -73,4 +83,5 @@ Before sharing Folio outside a trusted local network:
 - Do not publish port 8000 directly to the internet; bind it to the proxy/private network instead.
 - Back up the whole `/app/data` volume, including `accounts.sqlite3`, `portfolio.db` and `users/`.
 - Set `FOLIO_SESSION_TTL` if you want sessions shorter or longer than the default 7 days.
-- Account lockout, administrator unlock and per-user data isolation are built in. Public self-service signup and billing are not included; administrators create accounts from the **Account** page.
+- Treat `FOLIO_ADMIN_PASSWORD` as a one-time bootstrap secret and do not reuse it as the final administrator password. It is never stored in plaintext by Folio; after the forced change, only the `scrypt` hash of the new password remains in `data/accounts.sqlite3`.
+- Account lockout, forced initial password change, administrator unlock and per-user data isolation are built in. Public self-service signup and billing are not included; administrators create accounts from the **Account** page.

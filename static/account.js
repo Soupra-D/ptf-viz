@@ -88,7 +88,11 @@ function initLoginPage() {
       const data = await readJson(response);
       if (!response.ok) throw new Error((data && data.error) || 'Could not load sign-in status');
       if (data.authenticated) {
-        location.replace(safeNext());
+        location.replace(
+          data.user && data.user.must_change_password
+            ? '/account.html?must_change=1'
+            : safeNext()
+        );
         return;
       }
       applyMode(!!data.setup_required);
@@ -136,7 +140,11 @@ function initLoginPage() {
       });
       const data = await readJson(response);
       if (!response.ok) throw new Error((data && data.error) || `Request failed (${response.status})`);
-      location.replace(safeNext());
+      location.replace(
+        data && data.user && data.user.must_change_password
+          ? '/account.html?must_change=1'
+          : safeNext()
+      );
     } catch (error) {
       showNotice(error.message, true);
       submit.disabled = false;
@@ -247,10 +255,23 @@ function initAccountPage() {
     try {
       currentUser = await api('/api/account');
       renderIdentity();
-      const isAdmin = !!currentUser.is_admin;
+      const mustChange = !!currentUser.must_change_password;
+      const isAdmin = !!currentUser.is_admin && !mustChange;
       adminSection.hidden = !isAdmin;
       usersSection.hidden = !isAdmin;
-      if (isAdmin) await loadUsers();
+      document.querySelectorAll('.account-actions a.btn').forEach(link => {
+        link.hidden = mustChange;
+      });
+      if (mustChange) {
+        showNotice(
+          'The initial password from the deployment environment must be changed before continuing.',
+          'warn'
+        );
+        const current = $('#passwordForm').elements.current_password;
+        if (current) current.focus();
+      } else if (isAdmin) {
+        await loadUsers();
+      }
     } catch (error) {
       if (error.message !== 'Session expired. Sign in again.') showNotice(error.message, 'error');
     }
@@ -359,6 +380,10 @@ function initAccountPage() {
     }
     if (new_password.length < 12) {
       showNotice('New password must be at least 12 characters.', 'warn');
+      return;
+    }
+    if (new_password === current_password) {
+      showNotice('New password must differ from your current password.', 'warn');
       return;
     }
     if (new_password !== confirm) {
