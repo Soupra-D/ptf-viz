@@ -271,10 +271,15 @@ code {
 .flat { color: var(--muted) !important; }
 
 /* Buckets ---------------------------------------------------------------- */
-.bucket-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 18px; }
+.bucket-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 14px; margin-bottom: 18px;
+}
 .bucket-card {
   background: #fff; border: 1px solid var(--line); border-radius: var(--radius);
-  padding: 18px 20px; box-shadow: var(--shadow); position: relative; overflow: hidden;
+  padding: 18px 20px; box-shadow: var(--shadow); position: relative;
+  overflow: hidden; min-width: 0;
 }
 .bucket-card::before {
   content: ""; position: absolute; inset: 0 auto 0 0; width: 4px;
@@ -283,23 +288,25 @@ code {
 .bucket-cto { --bucket: #4f46e5; }
 .bucket-pea { --bucket: #059669; }
 .bucket-btc { --bucket: #f59e0b; }
-.bucket-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.bucket-title { display: flex; align-items: center; gap: 9px; }
+.bucket-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.bucket-title { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1 1 170px; }
+.bucket-title > div:last-child { min-width: 0; }
 .bucket-icon {
   width: 30px; height: 30px; border-radius: 9px;
   display: grid; place-items: center; font-size: 11px; font-weight: 800;
   color: var(--bucket); background: color-mix(in srgb, var(--bucket) 12%, white);
 }
 .bucket-title strong { font-size: 14px; }
-.bucket-title span { display: block; color: var(--muted); font-size: 11px; }
+.bucket-title span { display: block; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .bucket-value { font-size: 25px; font-weight: 720; letter-spacing: -.025em; margin-top: 12px; }
-.bucket-meta { display: flex; gap: 18px; margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
-.bucket-meta div span { display: block; color: var(--muted); font-size: 11px; }
-.bucket-meta div strong { display: block; font-size: 13.5px; font-weight: 650; margin-top: 1px; }
-.bucket-periods { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 13px; }
-.bucket-periods div { background: #f8fafc; border-radius: 8px; padding: 6px 7px; text-align: center; }
+.bucket-meta { display: flex; flex-wrap: wrap; gap: 10px 14px; margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+.bucket-meta div { flex: 1 1 84px; min-width: 0; }
+.bucket-meta div span { display: block; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.bucket-meta div strong { display: block; font-size: 13.5px; font-weight: 650; margin-top: 1px; overflow-wrap: anywhere; }
+.bucket-periods { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 13px; }
+.bucket-periods div { background: #f8fafc; border-radius: 8px; padding: 6px 7px; text-align: center; min-width: 0; }
 .bucket-periods span { display: block; color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: .05em; }
-.bucket-periods strong { display: block; font-size: 12.5px; font-weight: 700; margin-top: 1px; }
+.bucket-periods strong { display: block; font-size: 12.5px; font-weight: 700; margin-top: 1px; overflow-wrap: anywhere; }
 
 /* Charts ----------------------------------------------------------------- */
 .two-col { display: grid; grid-template-columns: 1.45fr 1fr; gap: 18px; align-items: start; }
@@ -537,8 +544,6 @@ tr.row-warning td { background: #fffbeb; }
 @media (max-width: 1180px) {
   .two-col { grid-template-columns: 1fr; }
   .period-grid { grid-template-columns: repeat(3, 1fr); }
-  .bucket-grid { grid-template-columns: 1fr 1fr; }
-  .bucket-card:last-child { grid-column: span 2; }
   .hero { grid-template-columns: 1fr; }
   .import-grid { grid-template-columns: 1fr; }
 }
@@ -561,7 +566,6 @@ tr.row-warning td { background: #fffbeb; }
   .hero-value { font-size: 34px; }
   .kpi-grid { grid-template-columns: repeat(2, 1fr); }
   .bucket-grid { grid-template-columns: 1fr; }
-  .bucket-card:last-child { grid-column: auto; }
   .report-grid { grid-template-columns: repeat(2, 1fr); }
   .info-list { grid-template-columns: 1fr; }
   .compare-form { flex-direction: column; }
