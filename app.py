@@ -350,7 +350,8 @@ class FolioHandler(BaseHTTPRequestHandler):
             period = (query.get("period") or "1Y").upper()
             if period not in analytics.PERIODS:
                 raise ValueError(f"Unknown period {period!r}")
-            self._json(analytics.compare(ticker, period))
+            scope = (query.get("scope") or "all").strip()
+            self._json(analytics.compare(ticker, period, scope))
             return
 
         if path == "/api/holdings":

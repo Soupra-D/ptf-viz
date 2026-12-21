@@ -401,6 +401,11 @@ tr.row-warning td { background: #fffbeb; }
 }
 .input-wrap input:focus { border-color: #a5b4fc; box-shadow: 0 0 0 3px rgba(99, 102, 241, .14); }
 .compare-form .btn { height: 42px; padding: 0 20px; }
+.compare-scope { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.compare-scope .muted { font-size: 12px; }
+.scope-checks { display: inline-flex; align-items: center; gap: 4px; background: #f1f5f9; border-radius: 10px; padding: 3px; flex-wrap: wrap; }
+.scope-check { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px; background: #fff; font-size: 12px; font-weight: 600; color: var(--ink-2); cursor: pointer; box-shadow: 0 1px 3px rgba(15, 23, 42, .06); }
+.scope-check input { accent-color: var(--accent); margin: 0; cursor: pointer; }
 .chips { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; }
 .chip {
   border: 1px solid var(--line); background: #fff; border-radius: 999px;

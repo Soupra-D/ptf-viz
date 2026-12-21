@@ -504,6 +504,29 @@ class ApiTest(TempDbTestCase):
             self.assertEqual(len(data["series"]["dates"]), len(data["series"]["benchmark"]))
             self.assertEqual(data["stats"]["portfolio"]["days"], 60)
 
+            status, data, _ = self.call(
+                "GET", "/api/compare?ticker=BENCH&period=ALL&scope=cto")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["scope"], "cto")
+            self.assertEqual(data["scopes"], ["cto"])
+            self.assertEqual(data["scope_label"], "CTO")
+            self.assertEqual(data["series"]["components"], [])
+
+            status, data, _ = self.call(
+                "GET", "/api/compare?ticker=BENCH&period=ALL&scope=" + urllib.parse.quote("cto,pea"))
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["scope"], "cto,pea")
+            self.assertEqual(data["scopes"], ["cto", "pea"])
+            self.assertEqual(data["scope_label"], "CTO + PEA")
+            self.assertEqual(
+                [item["key"] for item in data["series"]["components"]], ["cto", "pea"]
+            )
+
+            status, data, _ = self.call(
+                "GET", "/api/compare?ticker=BENCH&period=ALL&scope=BAD")
+            self.assertEqual(status, 400)
+            self.assertIn("Unknown portfolio scope", data["error"])
+
             status, data, _ = self.call("GET", "/api/compare?ticker=BENCH&period=BAD")
             self.assertEqual(status, 400)
 
