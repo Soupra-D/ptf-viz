@@ -21,23 +21,17 @@ from .importer import (
 )
 
 PERIODS = ["1D", "1W", "1M", "3M", "6M", "YTD", "1Y", "5Y", "ALL"]
+COMPARE_BUCKETS = ("cto", "pea", "btc")
+COMPARE_BUCKET_LABELS = {"cto": "CTO", "pea": "PEA", "btc": "BTC"}
 COMPARE_SCOPES = {
     "all": "Portfolio",
     "cto": "CTO",
     "pea": "PEA",
     "btc": "BTC",
     "cto_pea": "CTO + PEA",
-}
-_COMPARE_SCOPE_ALIASES = {
-    "all": "all",
-    "portfolio": "all",
-    "total": "all",
-    "cto": "cto",
-    "pea": "pea",
-    "btc": "btc",
-    "cto_pea": "cto_pea",
-    "cto+pea": "cto_pea",
-    "cto-pea": "cto_pea",
+    "cto_btc": "CTO + BTC",
+    "pea_btc": "PEA + BTC",
+    "cto_pea_btc": "Portfolio",
 }
 INCOME_TYPES = {"DIVIDEND", "INTEREST_PAYMENT"}
 # In-kind delivery rows that some Trade Republic exports emit twice for the
@@ -1084,11 +1078,12 @@ def performance(period: str = "ALL") -> dict:
 
 
 def annual_returns(model: dict, benchmark: dict | None = None, end: date | None = None,
-                   start_month: int = 1, series: dict | None = None) -> list[dict]:
+                   start_month: int = 1, series: dict | None = None,
+                   inception: date | None = None) -> list[dict]:
     if model.get("empty"):
         return []
     total = series or model["total"]
-    inception = model["inception"]
+    inception = inception or model["inception"]
     end = end or model["end"]
     rows = []
     first_year = inception.year - (inception.month < start_month)
@@ -1311,36 +1306,79 @@ def _benchmark_period_metrics(bench: dict, inception: date, end: date) -> dict:
     return out
 
 
-def _normalize_compare_scope(scope: str | None) -> str:
-    key = str(scope or "all").strip().lower().replace(" ", "")
-    key = _COMPARE_SCOPE_ALIASES.get(key, key)
-    if key not in COMPARE_SCOPES:
+def _normalize_compare_scope(scope: str | None) -> list[str]:
+    raw = str(scope or "all").strip().lower()
+    if not raw or raw in {"all", "portfolio", "total"}:
+        return list(COMPARE_BUCKETS)
+    key = raw.replace(" ", "")
+    legacy = {
+        "cto_pea": ["cto", "pea"],
+        "cto+pea": ["cto", "pea"],
+        "cto-pea": ["cto", "pea"],
+        "cto_btc": ["cto", "btc"],
+        "cto+btc": ["cto", "btc"],
+        "cto-btc": ["cto", "btc"],
+        "pea_btc": ["pea", "btc"],
+        "pea+btc": ["pea", "btc"],
+        "pea-btc": ["pea", "btc"],
+        "cto_pea_btc": ["cto", "pea", "btc"],
+    }
+    if key in legacy:
+        return legacy[key]
+    parts = [part for part in re.split(r"[,+_\-\s]+", raw) if part]
+    if not parts or any(part not in COMPARE_BUCKETS for part in parts):
         raise ValueError(f"Unknown portfolio scope {scope!r}")
-    return key
+    return [bucket for bucket in COMPARE_BUCKETS if bucket in parts]
 
 
-def _compare_series(model: dict, scope: str) -> dict:
-    if scope == "all":
+def _compare_scope_id(scopes: list[str]) -> str:
+    if len(scopes) == len(COMPARE_BUCKETS):
+        return "all"
+    return ",".join(scopes)
+
+
+def _compare_scope_label(scopes: list[str]) -> str:
+    if len(scopes) == len(COMPARE_BUCKETS):
+        return COMPARE_SCOPES["all"]
+    return " + ".join(COMPARE_BUCKET_LABELS[bucket] for bucket in scopes)
+
+
+def _series_inception(series: dict, fallback: date) -> date:
+    """First date where a selected portfolio has any activity or value."""
+    for i, day in enumerate(series["dates"]):
+        if any(
+            abs(float(values[i])) > 1e-9
+            for key, values in (
+                ("value", series["value"]),
+                ("cash", series["cash"]),
+                ("holdings", series["holdings"]),
+                ("external", series["external"]),
+            )
+            if i < len(values)
+        ):
+            return _parse_iso(day)
+    return fallback
+
+
+def _compare_series(model: dict, scopes: list[str]) -> dict:
+    if len(scopes) == len(COMPARE_BUCKETS):
         return model["total"]
-    if scope == "cto":
-        return model["cto"]
-    if scope == "pea":
-        return model["pea"]
-    if scope == "btc":
-        return model["btc"]
-    if scope == "cto_pea":
-        return model["cto_pea"]
-    raise ValueError(f"Unknown portfolio scope {scope!r}")
+    if len(scopes) == 1:
+        return model[scopes[0]]
+    return _combine_series([model[bucket] for bucket in scopes])
 
 
 def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
-    scope = _normalize_compare_scope(scope)
+    scopes = _normalize_compare_scope(scope)
+    scope_id = _compare_scope_id(scopes)
+    scope_label = _compare_scope_label(scopes)
     model = build_model()
     if model.get("empty"):
         return {"empty": True, "error": "Import transactions first."}
     inception = model["inception"]
     end = model["end"]
-    selected = _compare_series(model, scope)
+    selected = _compare_series(model, scopes)
+    selected_inception = _series_inception(selected, inception)
     risk_free = float(model["ctx"]["settings"].get("risk_free") or 0)
     bench = _benchmark_series(ticker, inception, end)
     if not bench["dates"]:
@@ -1353,12 +1391,12 @@ def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
     bench_first = _parse_iso(bench["dates"][0])
     bench_last = min(end, _parse_iso(bench["dates"][-1]))
     compare_end = min(end, bench_last)
-    if compare_end < max(inception, bench_first):
+    if compare_end < max(selected_inception, bench_first):
         raise ValueError("The benchmark has no overlapping history with the portfolio.")
 
     market_dates = [d for d in model["market_dates"] if d <= compare_end.isoformat()]
-    portfolio_periods = period_metrics(selected, market_dates, inception, compare_end)
-    benchmark_periods = _benchmark_period_metrics(bench, inception, compare_end)
+    portfolio_periods = period_metrics(selected, market_dates, selected_inception, compare_end)
+    benchmark_periods = _benchmark_period_metrics(bench, selected_inception, compare_end)
     end_s = compare_end.isoformat()
 
     period_rows = {}
@@ -1377,9 +1415,9 @@ def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
             "end": end_s,
         }
 
-    requested_start = inception if period == "ALL" else period_start(period, compare_end, inception)
-    start = max(requested_start, inception)
-    partial = requested_start < inception or requested_start < bench_first
+    requested_start = selected_inception if period == "ALL" else period_start(period, compare_end, selected_inception)
+    start = max(requested_start, selected_inception)
+    partial = requested_start < selected_inception or requested_start < bench_first
     dates = selected["dates"]
     # Base both sides on the last observation at or before the window start.
     first = max(bisect.bisect_right(dates, start.isoformat()) - 1, 0)
@@ -1407,8 +1445,9 @@ def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
     bench_series = _downsample(common_dates, bench_index)
 
     components = []
-    if scope == "cto_pea":
-        for key, label in (("cto", "CTO"), ("pea", "PEA")):
+    if len(scopes) > 1:
+        for key in scopes:
+            label = COMPARE_BUCKET_LABELS[key]
             component = model[key]
             component_base = component["twr"][first] if first < len(component["twr"]) else 1.0
             component_values = (
@@ -1467,8 +1506,9 @@ def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
     return {
         "empty": False,
         "period": period,
-        "scope": scope,
-        "scope_label": COMPARE_SCOPES[scope],
+        "scope": scope_id,
+        "scopes": scopes,
+        "scope_label": scope_label,
         "start": common_dates[0] if common_dates else start.isoformat(),
         "end": end_s,
         "portfolio_end": end.isoformat(),
@@ -1499,6 +1539,8 @@ def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
             "tracking_error": tracking_error,
             "information_ratio": information_ratio,
         },
-        "annual_returns": annual_returns(model, bench, compare_end, series=selected),
+        "annual_returns": annual_returns(
+            model, bench, compare_end, series=selected, inception=selected_inception
+        ),
         "warnings": _warnings(model, holdings_table(model)),
     }
