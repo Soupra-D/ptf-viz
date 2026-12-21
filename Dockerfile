@@ -12,4 +12,4 @@ EXPOSE 8000
 ENV PYTHONUNBUFFERED=1
 
 # Run the app
-CMD ["python3", "app.py", "--host", "0.0.0.5", "--port", "8000"]
+CMD ["python3", "app.py", "--host", "0.0.0.0", "--port", "8000"]

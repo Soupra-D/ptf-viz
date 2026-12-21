@@ -514,7 +514,7 @@ def _derive_bucket(total: dict, pea: dict, btc: dict) -> dict:
 def build_model(force: bool = False) -> dict:
     version = db.get_data_version()
     include_cash_setting = str(db.get_meta("include_cash", "auto"))
-    cache_key = (version, include_cash_setting, db.get_meta("risk_free", "0"))
+    cache_key = (str(db.current_path()), version, include_cash_setting, db.get_meta("risk_free", "0"))
     if not force and cache_key in _model_cache:
         return _model_cache[cache_key]
 
@@ -1092,7 +1092,7 @@ def _benchmark_series(ticker: str, start: date, end: date) -> dict:
     from . import market
 
     version = db.get_data_version()
-    key = (ticker, start.isoformat(), end.isoformat(), version)
+    key = (str(db.current_path()), ticker, start.isoformat(), end.isoformat(), version)
     if key in _benchmark_cache:
         return _benchmark_cache[key]
     resolved = market.resolve_ticker(ticker)

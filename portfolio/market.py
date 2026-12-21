@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any
 
 from . import db
@@ -442,21 +443,49 @@ def latest_quote(symbol: str) -> dict:
 # ---------------------------------------------------------------------------
 
 _refresh_lock = threading.Lock()
-_refresh_state: dict[str, Any] = {
-    "running": False,
-    "started_at": None,
-    "finished_at": None,
-    "total": 0,
-    "done": 0,
-    "current": None,
-    "errors": [],
-    "message": "",
-}
+_refresh_states: dict[str, dict[str, Any]] = {}
+
+
+def _new_refresh_state() -> dict[str, Any]:
+    return {
+        "running": False,
+        "started_at": None,
+        "finished_at": None,
+        "total": 0,
+        "done": 0,
+        "current": None,
+        "errors": [],
+        "message": "",
+    }
+
+
+def _refresh_key() -> str:
+    return str(db.current_path())
+
+
+def _refresh_state_for(key: str) -> dict[str, Any]:
+    state = _refresh_states.get(key)
+    if state is None:
+        state = _new_refresh_state()
+        _refresh_states[key] = state
+    return state
+
+
+def _update_refresh_state(key: str, **fields: Any) -> None:
+    with _refresh_lock:
+        _refresh_state_for(key).update(fields)
+
+
+def _copy_state(state: dict[str, Any]) -> dict[str, Any]:
+    copied = dict(state)
+    copied["errors"] = list(state.get("errors") or [])
+    return copied
 
 
 def get_refresh_status() -> dict:
+    key = _refresh_key()
     with _refresh_lock:
-        return dict(_refresh_state)
+        return _copy_state(_refresh_state_for(key))
 
 
 def is_stale(hours: int = 6) -> bool:
@@ -476,10 +505,12 @@ def start_refresh(force: bool = False) -> dict:
     if force:
         with _cache_lock:
             _chart_cache.clear()
+    key = _refresh_key()
     with _refresh_lock:
-        if _refresh_state["running"]:
-            return dict(_refresh_state)
-        _refresh_state.update({
+        state = _refresh_state_for(key)
+        if state["running"]:
+            return _copy_state(state)
+        state.update({
             "running": True,
             "started_at": db.utcnow(),
             "finished_at": None,
@@ -489,7 +520,7 @@ def start_refresh(force: bool = False) -> dict:
             "errors": [],
             "message": "Starting…",
         })
-    thread = threading.Thread(target=_refresh_worker, args=(force,), daemon=True)
+    thread = threading.Thread(target=_refresh_worker, args=(force, key), daemon=True)
     thread.start()
     return get_refresh_status()
 
@@ -499,101 +530,107 @@ def maybe_start_refresh() -> None:
         start_refresh(force=False)
 
 
-def _refresh_worker(force: bool) -> None:
+def _refresh_worker(force: bool, key: str | None = None) -> None:
+    key = key or _refresh_key()
     errors: list[dict] = []
-    try:
-        txs = db.all_transactions()
-        if not txs:
-            with _refresh_lock:
-                _refresh_state.update({
-                    "running": False, "finished_at": db.utcnow(),
-                    "message": "No transactions to refresh",
-                })
-            return
-        start = date.fromisoformat(min(t["date"] for t in txs)) - timedelta(days=60)
-        end = date.today()
-        symbols = sorted({t["symbol"] for t in txs if t["symbol"]})
-        with _refresh_lock:
-            _refresh_state.update({
-                "total": len(symbols), "done": 0,
-                "message": "Resolving instruments…",
-            })
-
-        currencies: set[str] = {"EUR"}
-        for tx in txs:
-            for code in (tx.get("original_currency"), tx.get("currency")):
-                if code and code.upper() != "EUR":
-                    currencies.add(code.upper())
-        for index, symbol in enumerate(symbols, start=1):
-            instrument = db.get_instrument(symbol) or {
-                "symbol": symbol, "name": "", "asset_class": "",
-            }
-            with _refresh_lock:
-                _refresh_state["current"] = symbol
-                _refresh_state["done"] = index - 1
-                _refresh_state["message"] = f"Fetching {symbol}…"
-            try:
-                resolved = _resolve_instrument(instrument)
-                yahoo_symbol = resolved.get("symbol") or ""
-                if not yahoo_symbol:
-                    raise ValueError("could not resolve a Yahoo symbol")
-                chart = fetch_chart(yahoo_symbol, start, end)
-                db.upsert_prices(symbol, chart["points"])
-                db.replace_splits(symbol, chart["splits"])
-                currencies.add(chart["currency"])
-                db.upsert_instrument(
-                    symbol,
-                    yahoo_symbol=yahoo_symbol,
-                    resolved_name=resolved.get("name") or chart["name"],
-                    currency=chart["currency"],
-                    status=resolved.get("status") or "resolved",
-                    confidence=resolved.get("confidence"),
-                    alternatives=json.dumps(resolved.get("alternatives") or []),
-                    last_fetched=db.utcnow(),
-                    error="",
+    with db.using_path(Path(key)):
+        try:
+            txs = db.all_transactions()
+            if not txs:
+                _update_refresh_state(
+                    key,
+                    running=False,
+                    finished_at=db.utcnow(),
+                    message="No transactions to refresh",
                 )
-            except Exception as exc:  # noqa: BLE001 - continue with other symbols
-                log.warning("refresh failed for %s: %s", symbol, exc)
-                errors.append({"symbol": symbol, "error": str(exc)})
-                db.upsert_instrument(
-                    symbol,
-                    status="unresolved",
-                    error=str(exc)[:500],
-                    last_fetched=db.utcnow(),
+                return
+            start = date.fromisoformat(min(t["date"] for t in txs)) - timedelta(days=60)
+            end = date.today()
+            symbols = sorted({t["symbol"] for t in txs if t["symbol"]})
+            _update_refresh_state(
+                key,
+                total=len(symbols),
+                done=0,
+                message="Resolving instruments…",
+            )
+
+            currencies: set[str] = {"EUR"}
+            for tx in txs:
+                for code in (tx.get("original_currency"), tx.get("currency")):
+                    if code and code.upper() != "EUR":
+                        currencies.add(code.upper())
+            for index, symbol in enumerate(symbols, start=1):
+                instrument = db.get_instrument(symbol) or {
+                    "symbol": symbol, "name": "", "asset_class": "",
+                }
+                _update_refresh_state(
+                    key,
+                    current=symbol,
+                    done=index - 1,
+                    message=f"Fetching {symbol}…",
                 )
-            time.sleep(0.25)
+                try:
+                    resolved = _resolve_instrument(instrument)
+                    yahoo_symbol = resolved.get("symbol") or ""
+                    if not yahoo_symbol:
+                        raise ValueError("could not resolve a Yahoo symbol")
+                    chart = fetch_chart(yahoo_symbol, start, end)
+                    db.upsert_prices(symbol, chart["points"])
+                    db.replace_splits(symbol, chart["splits"])
+                    currencies.add(chart["currency"])
+                    db.upsert_instrument(
+                        symbol,
+                        yahoo_symbol=yahoo_symbol,
+                        resolved_name=resolved.get("name") or chart["name"],
+                        currency=chart["currency"],
+                        status=resolved.get("status") or "resolved",
+                        confidence=resolved.get("confidence"),
+                        alternatives=json.dumps(resolved.get("alternatives") or []),
+                        last_fetched=db.utcnow(),
+                        error="",
+                    )
+                except Exception as exc:  # noqa: BLE001 - continue with other symbols
+                    log.warning("refresh failed for %s: %s", symbol, exc)
+                    errors.append({"symbol": symbol, "error": str(exc)})
+                    db.upsert_instrument(
+                        symbol,
+                        status="unresolved",
+                        error=str(exc)[:500],
+                        last_fetched=db.utcnow(),
+                    )
+                time.sleep(0.25)
 
-        with _refresh_lock:
-            _refresh_state.update({
-                "done": len(symbols),
-                "message": "Fetching FX rates…",
-            })
-        fx_rows = fetch_fx(start, end, currencies)
-        if fx_rows:
-            db.upsert_fx(fx_rows)
+            _update_refresh_state(
+                key,
+                done=len(symbols),
+                message="Fetching FX rates…",
+            )
+            fx_rows = fetch_fx(start, end, currencies)
+            if fx_rows:
+                db.upsert_fx(fx_rows)
 
-        db.set_meta("last_refresh", db.utcnow())
-        db.bump_version()
-        with _refresh_lock:
-            _refresh_state.update({
-                "running": False,
-                "finished_at": db.utcnow(),
-                "current": None,
-                "errors": errors,
-                "message": (
+            db.set_meta("last_refresh", db.utcnow())
+            db.bump_version()
+            _update_refresh_state(
+                key,
+                running=False,
+                finished_at=db.utcnow(),
+                current=None,
+                errors=errors,
+                message=(
                     f"Updated {len(symbols) - len(errors)}/{len(symbols)} instruments"
                     if errors else f"Updated {len(symbols)} instruments"
                 ),
-            })
-    except Exception as exc:  # noqa: BLE001 - surface fatal error
-        log.exception("refresh worker failed")
-        with _refresh_lock:
-            _refresh_state.update({
-                "running": False,
-                "finished_at": db.utcnow(),
-                "errors": errors + [{"symbol": "*", "error": str(exc)}],
-                "message": f"Refresh failed: {exc}",
-            })
+            )
+        except Exception as exc:  # noqa: BLE001 - surface fatal error
+            log.exception("refresh worker failed")
+            _update_refresh_state(
+                key,
+                running=False,
+                finished_at=db.utcnow(),
+                errors=errors + [{"symbol": "*", "error": str(exc)}],
+                message=f"Refresh failed: {exc}",
+            )
 
 
 def _resolve_instrument(instrument: dict) -> dict:

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Sign in · Folio</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/account.js"></script>
+</head>
+<body class="auth-page">
+  <main class="auth-shell">
+    <section class="auth-aside">
+      <a class="auth-brand" href="/login.html" aria-label="Folio">
+        <span class="brand-mark">F</span>
+        <span class="brand-text">
+          <strong>Folio</strong>
+          <span>Portfolio lab</span>
+        </span>
+      </a>
+      <div class="auth-pitch">
+        <span class="hero-label">Multi-user portfolio lab</span>
+        <h1>One clear view for every investor on your workspace.</h1>
+        <p>Track portfolios, compare benchmarks and run quality screens in isolated per-user workspaces.</p>
+      </div>
+      <ul class="auth-points">
+        <li>Private portfolio database per account</li>
+        <li>Server-side sessions with expiring cookies</li>
+        <li>Administrator tools for users and access</li>
+      </ul>
+    </section>
+
+    <section class="auth-card">
+      <div id="authNotice" class="auth-notice" role="status" aria-live="polite" hidden></div>
+      <form id="loginForm" class="auth-form" novalidate>
+        <div class="auth-heading">
+          <span id="authEyebrow">Welcome back</span>
+          <h2 id="authTitle">Sign in to Folio</h2>
+          <p id="authSubtitle">Enter your username and password to open your portfolio.</p>
+        </div>
+        <label class="field">
+          <span>Username</span>
+          <input id="loginName" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" required>
+        </label>
+        <label class="field" id="confirmField" hidden>
+          <span>Confirm password</span>
+          <input id="loginConfirm" name="confirm" type="password" autocomplete="new-password">
+        </label>
+        <p id="passwordHint" class="auth-hint" hidden>Use at least 12 characters.</p>
+        <button class="btn primary auth-submit" id="loginSubmit" type="submit">Sign in</button>
+      </form>
+      <p class="auth-footnote">Sessions expire automatically. Ask an administrator to unlock a locked account.</p>
+    </section>
+  </main>
+  <noscript><p class="auth-noscript">JavaScript is required to sign in.</p></noscript>
+</body>
+</html>

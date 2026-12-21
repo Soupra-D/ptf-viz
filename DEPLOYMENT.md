@@ -41,6 +41,10 @@ services:
       - portfolio_data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
+      # Enable when Folio is served over HTTPS (or X-Forwarded-Proto: https is set):
+      # - FOLIO_COOKIE_SECURE=1
+      # Optional session lifetime in seconds (300–7776000, default 7 days):
+      # - FOLIO_SESSION_TTL=604800
 
 volumes:
   portfolio_data:
@@ -58,5 +62,15 @@ volumes:
 Once the stack is successfully deployed and running:
 - Open your browser and go to:  
   👉 **`http://192.168.1.111:8000`** (or replace with your Proxmox node/VM IP if Portainer proxies it differently).
-- On first load, go to **Import** to upload your transactions CSV, or click **Load demo portfolio** to test right away.
-- All database records are safely persisted via the Docker volume `portfolio_data`.
+- On first load, create the initial administrator on the sign-in page. The first account keeps `data/portfolio.db`; additional users created from **Account → Users** receive isolated databases under `data/users/`.
+- Go to **Import** to upload your transactions CSV, or click **Load demo portfolio** to test right away.
+- All account records, sessions and per-user portfolio databases are persisted via the Docker volume `portfolio_data` (`/app/data`).
+
+## Step 4: Exposing it as a SaaS
+
+Before sharing Folio outside a trusted local network:
+- Put Folio behind an HTTPS-terminating reverse proxy (Caddy, Nginx, Traefik or your cloud load balancer). Forward `X-Forwarded-Proto: https` or set `FOLIO_COOKIE_SECURE=1`.
+- Do not publish port 8000 directly to the internet; bind it to the proxy/private network instead.
+- Back up the whole `/app/data` volume, including `accounts.sqlite3`, `portfolio.db` and `users/`.
+- Set `FOLIO_SESSION_TTL` if you want sessions shorter or longer than the default 7 days.
+- Account lockout, administrator unlock and per-user data isolation are built in. Public self-service signup and billing are not included; administrators create accounts from the **Account** page.

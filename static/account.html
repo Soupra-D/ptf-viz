@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Account &amp; users · Folio</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/account.js"></script>
+</head>
+<body class="account-page">
+  <header class="account-topbar">
+    <a class="brand account-brand" href="/" aria-label="Folio portfolio">
+      <span class="brand-mark">F</span>
+      <span class="brand-text">
+        <strong>Folio</strong>
+        <span>Portfolio lab</span>
+      </span>
+    </a>
+    <div class="account-actions">
+      <a class="btn ghost" href="/">Portfolio</a>
+      <a class="btn ghost" href="/stock.html">Quality &amp; DCF</a>
+      <button class="btn danger" id="logoutBtn" type="button">Sign out</button>
+    </div>
+  </header>
+
+  <main class="account-main" id="accountPage">
+    <div class="account-heading">
+      <div>
+        <span class="hero-label">Workspace</span>
+        <h1>Account &amp; users</h1>
+        <p class="muted">Manage your password and, as an administrator, who can access this Folio workspace.</p>
+      </div>
+    </div>
+
+    <div id="accountNotice" class="banner" role="status" aria-live="polite" hidden></div>
+
+    <div class="account-grid">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Your account</h2>
+            <p class="muted">Details of the signed-in account.</p>
+          </div>
+          <span id="accountRole" class="badge neutral">—</span>
+        </div>
+        <div class="info-list">
+          <div><span>Username</span><strong id="accountUsername">—</strong></div>
+          <div><span>Created</span><strong id="accountCreated">—</strong></div>
+          <div><span>Last sign-in</span><strong id="accountLastLogin">—</strong></div>
+          <div><span>Session expires</span><strong id="accountSession">—</strong></div>
+        </div>
+
+        <h3 class="account-section-title">Change password</h3>
+        <form id="passwordForm" class="form-grid account-password-form" novalidate>
+          <label>
+            <span>Current password</span>
+            <input name="current_password" type="password" autocomplete="current-password" required>
+          </label>
+          <label>
+            <span>New password</span>
+            <input name="new_password" type="password" autocomplete="new-password" minlength="12" required>
+          </label>
+          <label>
+            <span>Confirm new password</span>
+            <input name="confirm" type="password" autocomplete="new-password" minlength="12" required>
+          </label>
+          <div class="row-actions">
+            <button class="btn primary" type="submit">Update password</button>
+            <span class="muted">Changing your password signs out every session.</span>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" id="adminSection" hidden>
+        <div class="card-head">
+          <div>
+            <h2>Create account</h2>
+            <p class="muted">Add a user with their own isolated portfolio database.</p>
+          </div>
+        </div>
+        <form id="createUserForm" class="form-grid create-user-form" novalidate>
+          <label>
+            <span>Username</span>
+            <input name="name" autocomplete="off" autocapitalize="none" spellcheck="false" minlength="1" maxlength="64" required>
+          </label>
+          <label>
+            <span>Initial password</span>
+            <input name="password" type="password" autocomplete="new-password" minlength="12" required>
+          </label>
+          <label class="check create-user-admin">
+            <input name="is_admin" type="checkbox">
+            <span>Administrator</span>
+          </label>
+          <button class="btn primary" type="submit">Create account</button>
+        </form>
+      </section>
+
+      <section class="card account-users-card" id="usersSection" hidden>
+        <div class="card-head">
+          <div>
+            <h2>Users</h2>
+            <p class="muted">Unlock, disable, reset passwords or remove accounts.</p>
+          </div>
+          <button class="btn ghost small" id="refreshUsersBtn" type="button">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data users-table">
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Sessions</th>
+                <th>Last sign-in</th>
+                <th>Created</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="usersBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+  <noscript><p class="auth-noscript">JavaScript is required to manage your account.</p></noscript>
+</body>
+</html>
