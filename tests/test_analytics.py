@@ -668,6 +668,20 @@ class CompareScopeTest(TempDbTestCase):
         )
         self.assertEqual(single["series"]["components"], [])
 
+    def test_short_benchmark_rebases_chart_and_returns_together(self):
+        resolved, chart = self._stub_benchmark()
+        chart["points"] = chart["points"][-20:]
+        with mock.patch.object(market, "resolve_ticker", return_value=resolved), \
+             mock.patch.object(market, "fetch_chart", return_value=chart):
+            result = analytics.compare("BENCH", "1Y", "cto,btc")
+        series = result["series"]
+        self.assertEqual(result["start"], day(19))
+        for side in ("portfolio", "benchmark"):
+            self.assertAlmostEqual(series[side][0], 100)
+            change = series[side][-1] / 100 - 1
+            self.assertAlmostEqual(result["periods"]["1Y"][side], change)
+            self.assertAlmostEqual(result["stats"][side]["total_return"], change)
+
 
 class CompareScopeInceptionTest(TempDbTestCase):
     def setUp(self) -> None:
@@ -713,6 +727,16 @@ class CompareScopeInceptionTest(TempDbTestCase):
 
         self.assertEqual(both["start"], day(90))
         self.assertEqual(both["periods"]["1Y"]["start"], day(90))
+        series = both["series"]
+        pea_values = series["components"][1]["values"]
+        first = series["dates"].index(day(30))
+        self.assertEqual(pea_values[:first], [None] * first)
+        self.assertAlmostEqual(pea_values[first], 100.0)
+
+    def test_empty_bucket_has_no_return(self):
+        result = analytics.compare("BENCH", "1Y", "btc")
+        self.assertTrue(result["empty"])
+        self.assertEqual(result["error"], "No BTC history.")
 
 
 if __name__ == "__main__":

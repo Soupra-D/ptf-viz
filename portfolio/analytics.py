@@ -1266,46 +1266,6 @@ def _benchmark_window_risk(bench: dict, start: date, end: date, risk_free: float
     }
 
 
-def _benchmark_period_metrics(bench: dict, inception: date, end: date) -> dict:
-    """Benchmark returns for every period, anchored on the common end date."""
-    end_s = end.isoformat()
-    out = {}
-    first = _parse_iso(bench["dates"][0]) if bench["dates"] else end
-    for period in PERIODS:
-        if period == "1D":
-            last_index = bisect.bisect_right(bench["dates"], end_s) - 1
-            value = 0.0
-            for i in range(last_index, 0, -1):
-                if bench["values"][i - 1]:
-                    item = bench["values"][i] / bench["values"][i - 1] - 1.0
-                    if abs(item) > 1e-9:
-                        value = item
-                        break
-            out[period] = {
-                "return": value, "start": None, "end": end_s,
-                "partial": False, "annualized": None,
-            }
-            continue
-        requested = inception if period == "ALL" else period_start(period, end, inception)
-        # Both series must cover the window: if the portfolio is younger than
-        # the requested period, the benchmark starts at inception too.
-        effective = max(requested, first, inception)
-        partial = requested < first or requested < inception
-        value = _benchmark_return(bench, effective, end) if effective < end else 0.0
-        days = max((end - effective).days, 1)
-        annualized = None
-        if value is not None and days >= 30 and value > -1:
-            annualized = (1.0 + value) ** (365.0 / days) - 1.0
-        out[period] = {
-            "return": value,
-            "start": effective.isoformat(),
-            "end": end_s,
-            "partial": partial,
-            "annualized": annualized,
-        }
-    return out
-
-
 def _normalize_compare_scope(scope: str | None) -> list[str]:
     raw = str(scope or "all").strip().lower()
     if not raw or raw in {"all", "portfolio", "total"}:
@@ -1343,21 +1303,11 @@ def _compare_scope_label(scopes: list[str]) -> str:
     return " + ".join(COMPARE_BUCKET_LABELS[bucket] for bucket in scopes)
 
 
-def _series_inception(series: dict, fallback: date) -> date:
-    """First date where a selected portfolio has any activity or value."""
+def _series_inception(series: dict) -> date | None:
     for i, day in enumerate(series["dates"]):
-        if any(
-            abs(float(values[i])) > 1e-9
-            for key, values in (
-                ("value", series["value"]),
-                ("cash", series["cash"]),
-                ("holdings", series["holdings"]),
-                ("external", series["external"]),
-            )
-            if i < len(values)
-        ):
+        if any(abs(series[key][i]) > 1e-9 for key in ("cash", "holdings", "external")):
             return _parse_iso(day)
-    return fallback
+    return None
 
 
 def _compare_series(model: dict, scopes: list[str]) -> dict:
@@ -1378,7 +1328,11 @@ def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
     inception = model["inception"]
     end = model["end"]
     selected = _compare_series(model, scopes)
-    selected_inception = _series_inception(selected, inception)
+    starts = {key: _series_inception(model[key]) for key in scopes}
+    active = [day for day in starts.values() if day is not None]
+    if not active:
+        return {"empty": True, "error": f"No {scope_label} history."}
+    selected_inception = min(active)
     risk_free = float(model["ctx"]["settings"].get("risk_free") or 0)
     bench = _benchmark_series(ticker, inception, end)
     if not bench["dates"]:
@@ -1394,30 +1348,26 @@ def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
     if compare_end < max(selected_inception, bench_first):
         raise ValueError("The benchmark has no overlapping history with the portfolio.")
 
-    market_dates = [d for d in model["market_dates"] if d <= compare_end.isoformat()]
-    portfolio_periods = period_metrics(selected, market_dates, selected_inception, compare_end)
-    benchmark_periods = _benchmark_period_metrics(bench, selected_inception, compare_end)
+    shared_start = max(selected_inception, bench_first)
     end_s = compare_end.isoformat()
-
+    market_dates = [d for d in model["market_dates"] if shared_start.isoformat() <= d <= end_s]
     period_rows = {}
     for key in PERIODS:
-        p = portfolio_periods[key]
-        b = benchmark_periods[key]
-        diff = None
-        if p["return"] is not None and b["return"] is not None:
-            diff = p["return"] - b["return"]
+        requested = period_start(key, compare_end, selected_inception)
+        start = max(requested, shared_start)
+        portfolio_return, _, _ = _return_between(selected, start, compare_end)
+        benchmark_return = _benchmark_return(bench, start, compare_end)
         period_rows[key] = {
-            "portfolio": p["return"],
-            "benchmark": b["return"],
-            "diff": diff,
-            "partial": p["partial"] or b["partial"],
-            "start": p["start"],
+            "portfolio": portfolio_return,
+            "benchmark": benchmark_return,
+            "diff": portfolio_return - benchmark_return if None not in (portfolio_return, benchmark_return) else None,
+            "partial": requested < shared_start,
+            "start": start.isoformat(),
             "end": end_s,
         }
 
-    requested_start = selected_inception if period == "ALL" else period_start(period, compare_end, selected_inception)
-    start = max(requested_start, selected_inception)
-    partial = requested_start < selected_inception or requested_start < bench_first
+    start = _parse_iso(period_rows[period]["start"])
+    partial = period_rows[period]["partial"]
     dates = selected["dates"]
     # Base both sides on the last observation at or before the window start.
     first = max(bisect.bisect_right(dates, start.isoformat()) - 1, 0)
@@ -1449,12 +1399,14 @@ def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
         for key in scopes:
             label = COMPARE_BUCKET_LABELS[key]
             component = model[key]
-            component_base = component["twr"][first] if first < len(component["twr"]) else 1.0
-            component_values = (
-                [100.0 * component["twr"][i] / component_base for i in range(first, last + 1)]
-                if component_base else []
-            )
-            component_series = _downsample(common_dates, component_values[p_index:p_index + length])
+            component_values = [None] * length
+            if starts[key] is not None:
+                base_index = max(first, bisect.bisect_left(dates, starts[key].isoformat()))
+                base = component["twr"][base_index]
+                if base:
+                    for i in range(base_index, first + length):
+                        component_values[i - first] = 100.0 * component["twr"][i] / base
+            component_series = _downsample(common_dates, component_values)
             components.append({
                 "key": key,
                 "label": label,
@@ -1540,7 +1492,7 @@ def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
             "information_ratio": information_ratio,
         },
         "annual_returns": annual_returns(
-            model, bench, compare_end, series=selected, inception=selected_inception
+            model, bench, compare_end, series=selected, inception=shared_start
         ),
         "warnings": _warnings(model, holdings_table(model)),
     }

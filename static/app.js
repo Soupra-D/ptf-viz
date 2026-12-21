@@ -28,7 +28,7 @@ const state = {
   compareScopes: ['cto', 'pea', 'btc'],
   compareTicker: '',
   compare: null,
-  compareLoading: false,
+  compareRequest: 0,
   holdingsBucket: 'ALL',
   holdingsSearch: '',
   tx: { limit: 50, offset: 0, account: '', type: '', q: '' },
@@ -762,7 +762,7 @@ async function loadCompare(ticker, period, scopes = state.compareScopes) {
   if (!ticker) { toast('Enter a ticker or choose a preset', true); return; }
   const selected = normalizeCompareScopes(scopes);
   const scopeParam = selected.length === 3 ? 'all' : selected.join(',');
-  state.compareLoading = true;
+  const request = ++state.compareRequest;
   state.compareTicker = ticker;
   state.comparePeriod = period;
   state.compareScopes = selected;
@@ -774,7 +774,9 @@ async function loadCompare(ticker, period, scopes = state.compareScopes) {
   if (info) info.innerHTML = `<span class="muted">Resolving <code>${esc(ticker)}</code> and loading prices…</span>`;
   try {
     const data = await api(`/api/compare?ticker=${encodeURIComponent(ticker)}&period=${encodeURIComponent(period)}&scope=${encodeURIComponent(scopeParam)}`);
+    if (request !== state.compareRequest) return;
     if (data.empty) {
+      state.compare = null;
       $('#compareEmpty').hidden = false;
       $('#compareContent').hidden = true;
       if (info) info.innerHTML = `<span class="badge amber">${esc(data.error || 'Import transactions first.')}</span>`;
@@ -786,14 +788,14 @@ async function loadCompare(ticker, period, scopes = state.compareScopes) {
     if (info) info.innerHTML = '';
     renderCompare(data);
   } catch (err) {
+    if (request !== state.compareRequest) return;
     state.compare = null;
     $('#compareContent').hidden = true;
     $('#compareEmpty').hidden = false;
     if (info) info.innerHTML = `<span class="badge negative">${esc(err.message)}</span>`;
     toast(err.message, true);
   } finally {
-    state.compareLoading = false;
-    if (btn) { btn.disabled = false; btn.textContent = 'Compare'; }
+    if (request === state.compareRequest && btn) { btn.disabled = false; btn.textContent = 'Compare'; }
   }
 }
 
