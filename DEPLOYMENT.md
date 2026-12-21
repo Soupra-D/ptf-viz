@@ -61,6 +61,10 @@ Before deploying, supply the initial administrator password:
 - For Portainer, add `FOLIO_ADMIN_PASSWORD` (and optionally `FOLIO_ADMIN_USERNAME`, default `admin`) in the stack's **Environment variables** section.
 - Compose refuses to start without `FOLIO_ADMIN_PASSWORD`. Folio rejects the example placeholder password and requires the new administrator to change the password on first sign-in.
 
+> **About Portainer's `stack.env file operation` notice:** This is an informational banner shown under **Environment variables**, not a deployment error. It only applies when the Compose file itself references `env_file: stack.env`. Folio uses `environment:` substitution from the values set in Portainer's **Environment variables** section, so you do not need to commit a `stack.env` or `.env` file to Git.
+>
+> For **Repository** deployment choose your branch (for example `feat/auth-multi-user`) and Compose path `docker-compose.yml`. Add `FOLIO_ADMIN_PASSWORD` in **Environment variables**, then click **Deploy the stack**. If deployment truly fails, check the red Portainer error or container logs; a missing variable appears as `required variable FOLIO_ADMIN_PASSWORD is missing` and means the variable was not added with that exact name.
+
 8. Scroll down and click **Deploy the stack**.
 
 ---
