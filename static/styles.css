@@ -631,6 +631,8 @@ tr.row-warning td { background: #fffbeb; }
 #columnOrder button:disabled { opacity:.35; cursor:default; }
 .hero-totals { display:flex; flex-wrap:wrap; gap:1.25rem 2rem; }
 .hero-totals .hero-value { font-size:clamp(1.5rem, 2.4vw, 2.25rem); }
+.hero-total { padding-right: 1.5rem; border-right: 1px solid rgba(255, 255, 255, .16); }
+.hero-total .hero-label { color: #fff; }
 
 /* Stock quality screen ---------------------------------------------------- */
 .stock-search-card { padding:18px 20px; }

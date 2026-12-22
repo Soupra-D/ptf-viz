@@ -540,12 +540,20 @@ function renderOverview(s) {
   const all = periods.ALL || {};
   const buckets = s.buckets || {};
   const start = s.inception ? dateLong(s.inception) : '';
+  const bucketKeys = ['CTO', 'PEA', 'BTC'];
+  const totalHoldings = bucketKeys.reduce((sum, key) => sum + (Number(buckets[key]?.holdings) || 0), 0);
   $('#hero').innerHTML = `
     <div>
-      <div class="hero-totals">${['CTO', 'PEA', 'BTC'].map(key => `<div>
-        <div class="hero-label">Total ${key}</div>
-        <div class="hero-value">${money(buckets[key]?.holdings)}</div>
-      </div>`).join('')}</div>
+      <div class="hero-totals">
+        <div class="hero-total">
+          <div class="hero-label">Total</div>
+          <div class="hero-value">${money(totalHoldings)}</div>
+        </div>
+        ${bucketKeys.map(key => `<div>
+          <div class="hero-label">${key}</div>
+          <div class="hero-value">${money(buckets[key]?.holdings)}</div>
+        </div>`).join('')}
+      </div>
       <div class="hero-delta">
         <span class="sub">Holdings at market value · cash shown separately · since ${esc(start)}</span>
       </div>
