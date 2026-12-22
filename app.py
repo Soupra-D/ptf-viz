@@ -69,6 +69,22 @@ def parse_flag(value: Any) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def parse_boolean_option(value: Any, name: str, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        if low in {"false", "0", "no", "off", ""}:
+            return False
+    raise ValueError(f"{name} must be true or false")
+
+
 def parse_user_id(body: dict) -> int:
     raw = body.get("user_id", body.get("id"))
     if raw is None or isinstance(raw, bool):
@@ -639,7 +655,13 @@ class FolioHandler(BaseHTTPRequestHandler):
             text = str(body.get("csv") or "")
             if not text.strip():
                 raise ValueError("The CSV is empty.")
-            report = importer.preview_import(text, replace=bool(body.get("replace")))
+            essentials_raw = body.get("essentials_only", body.get("essential_only"))
+            if essentials_raw is None:
+                essentials_raw = body.get("essentials")
+            essentials_only = parse_boolean_option(essentials_raw, "essentials_only")
+            report = importer.preview_import(
+                text, replace=bool(body.get("replace")), essentials_only=essentials_only
+            )
             self._json(report)
             return
 
@@ -648,11 +670,25 @@ class FolioHandler(BaseHTTPRequestHandler):
             if not text.strip():
                 raise ValueError("The CSV is empty.")
             filename = str(body.get("filename") or "upload.csv")[:200]
-            report = importer.import_text(text, filename=filename, replace=bool(body.get("replace")))
+            essentials_raw = body.get("essentials_only", body.get("essential_only"))
+            if essentials_raw is None:
+                essentials_raw = body.get("essentials")
+            essentials_only = parse_boolean_option(essentials_raw, "essentials_only")
+            report = importer.import_text(
+                text, filename=filename, replace=bool(body.get("replace")),
+                essentials_only=essentials_only,
+            )
             # Kick off a price refresh if new data arrived.
             if report.get("imported"):
                 market.start_refresh(force=False)
             self._json({**report, "refreshing": market.get_refresh_status()})
+            return
+
+        if path in ("/api/transactions", "/api/transactions/manual"):
+            result = importer.create_manual_transaction(body)
+            if result.get("imported") and (result.get("transaction") or {}).get("symbol"):
+                market.start_refresh(force=False)
+            self._json({**result, "refreshing": market.get_refresh_status()})
             return
 
         if path == "/api/demo":

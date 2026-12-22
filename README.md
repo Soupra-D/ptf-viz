@@ -15,6 +15,14 @@ copy of Chart.js. There are no external Python dependencies to install.
   an economic-content hash when there is no id), both against existing data
   and within the same file. You can preview a file before importing, see row
   errors and duplicate warnings, append to existing data, or replace it.
+  Enable **Import essentials only** (`essentials_only: true`) to keep only
+  portfolio-relevant rows and fields, dropping card/bank activity and private
+  counterparty, IBAN, payment-reference and MCC metadata.
+- **Manual transaction entry** — add one transaction at a time from the
+  **Activity** view using compact option lists for type, account and asset
+  class. Enter a ticker and shares/price (or amount), and choose labels such as
+  **Buy**/**Sell**; the backend stores the existing technical values (`BUY`,
+  `SELL`, `DEFAULT`, `PEA`, `STOCK`, `FUND`, `CRYPTO`).
 - **Live market valuation** — prices come from Yahoo Finance, converted to EUR
   using ECB reference rates (via Frankfurter, with a Yahoo FX fallback). ISINs
   are resolved to Yahoo symbols automatically and flagged when confidence is
@@ -183,7 +191,12 @@ Key fields:
 
 Unknown extra columns are ignored. Rows that fail validation are skipped and
 reported with their CSV line number; valid rows in the same file are still
-imported.
+imported. Both `/api/import/preview` and `/api/import` accept boolean
+`essentials_only` (default `false`): when `true`, only portfolio-relevant types
+are imported (card transactions, card fees and direct-debit banking rows are
+skipped and reported as `filtered_out`), and non-essential fields
+(`category`, `original_amount`, `counterparty_name`, `counterparty_iban`,
+`payment_reference`, `mcc_code`) are cleared before deduplication/storage.
 
 ## Market data and offline behaviour
 
@@ -262,8 +275,9 @@ where `scope` is `all` or a comma-separated subset of `cto`, `pea`, `btc`:
 `GET /api/stock-pe?ticker=&provider=`, `GET /api/export.csv`. Authentication
 `POST` routes are `/api/auth/setup`, `/api/auth/login` and `/api/auth/logout`;
 account routes are `/api/account/password` and `/api/users/{create,unlock,disable,enable,reset-password,delete}` (admin only). Existing `POST` routes cover
-import/preview, settings, instrument overrides, refresh, benchmark testing and
-data deletion.
+import/preview (with optional `essentials_only` boolean), manual transactions
+(`POST /api/transactions` or `/api/transactions/manual`), settings, instrument
+overrides, refresh, benchmark testing and data deletion.
 
 ## Tests
 

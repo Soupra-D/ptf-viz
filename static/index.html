@@ -274,8 +274,66 @@
         <div class="card">
           <div class="card-head">
             <div>
+              <h2>Add transaction</h2>
+              <p class="muted">Enter one row manually. Buy/Sell need shares and price, or a total amount with shares or price. Cash types need an amount.</p>
+            </div>
+          </div>
+          <form id="manualTxForm" class="manual-tx-form">
+            <label>
+              <span>Date</span>
+              <input id="manualDate" name="date" type="date" required>
+            </label>
+            <label>
+              <span>Type</span>
+              <select id="manualType" name="type" required>
+                <option value="BUY">Buy</option>
+                <option value="SELL">Sell</option>
+                <option value="DIVIDEND">Dividend</option>
+                <option value="INTEREST_PAYMENT">Interest</option>
+                <option value="CUSTOMER_INPAYMENT">Deposit</option>
+                <option value="TRANSFER_OUT">Withdrawal</option>
+              </select>
+            </label>
+            <label>
+              <span>Account</span>
+              <select id="manualAccount" name="account_type" required>
+                <option value="DEFAULT">CTO</option>
+                <option value="PEA">PEA</option>
+              </select>
+            </label>
+            <label>
+              <span>Ticker / ISIN</span>
+              <input id="manualTicker" name="symbol" type="text" placeholder="AAPL, BTC, US0378331005" autocomplete="off" spellcheck="false">
+            </label>
+            <label>
+              <span>Asset class</span>
+              <select id="manualAsset" name="asset_class" required>
+                <option value="STOCK">Stock</option>
+                <option value="FUND">Fund</option>
+                <option value="CRYPTO">Crypto</option>
+              </select>
+            </label>
+            <label>
+              <span>Shares</span>
+              <input id="manualShares" name="shares" type="number" min="0" step="any" placeholder="10">
+            </label>
+            <label>
+              <span>Price (EUR)</span>
+              <input id="manualPrice" name="price" type="number" min="0" step="any" placeholder="150.00">
+            </label>
+            <label>
+              <span>Amount (EUR)</span>
+              <input id="manualAmount" name="amount" type="number" min="0" step="any" placeholder="optional">
+            </label>
+            <button class="btn primary" id="manualAddBtn" type="submit">Add transaction</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
               <h2>Transactions</h2>
-              <p class="muted">Every imported row, newest first.</p>
+              <p class="muted">Every imported or manually added row, newest first.</p>
             </div>
             <a class="btn ghost" href="/api/export.csv">Export CSV</a>
           </div>
@@ -310,7 +368,10 @@
             <div class="or-row"><span>or paste CSV text</span></div>
             <textarea id="csvText" class="csv-text" placeholder="datetime,date,account_type,category,type,…" spellcheck="false"></textarea>
             <div class="import-options">
-              <label class="check"><input type="checkbox" id="replaceCheck"> <span>Replace all existing data instead of appending</span></label>
+              <div class="import-checks">
+                <label class="check"><input type="checkbox" id="replaceCheck"> <span>Replace all existing data instead of appending</span></label>
+                <label class="check" title="Keep only portfolio-relevant rows and fields; drop private counterparty, IBAN, payment reference and card data."><input type="checkbox" id="essentialsOnlyCheck" name="essentials_only" value="true"> <span>Import essentials only (portfolio rows and fields, without private metadata)</span></label>
+              </div>
               <div class="row-actions">
                 <button class="btn ghost" id="previewBtn" type="button">Check import</button>
                 <button class="btn primary" id="importBtn" type="button" disabled>Import</button>

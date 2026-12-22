@@ -1089,10 +1089,10 @@ async function ensureSummary() {
   return state.summary;
 }
 
-function fillSelect(select, values, current, allLabel) {
+function fillSelect(select, values, current, allLabel, labelFn = null) {
   if (!select) return;
   select.innerHTML = `<option value="">${esc(allLabel)}</option>` +
-    (values || []).map((v) => `<option value="${esc(v)}">${esc(String(v).replace(/_/g, ' '))}</option>`).join('');
+    (values || []).map((v) => `<option value="${esc(v)}">${esc(labelFn ? labelFn(v) : String(v).replace(/_/g, ' '))}</option>`).join('');
   select.value = current || '';
 }
 
@@ -1103,6 +1103,23 @@ function txTypeClass(type) {
   if (['DIVIDEND', 'INTEREST_PAYMENT', 'CUSTOMER_INPAYMENT', 'CUSTOMER_INBOUND', 'REFERRAL', 'BENEFITS_SAVEBACK'].includes(t) || t.startsWith('TRANSFER_IN') || t.startsWith('TRANSFER_INSTANT_IN')) return 'cash';
   if (t.includes('FEE') || t.includes('TAX')) return 'tax';
   return '';
+}
+
+const TX_TYPE_LABELS = {
+  BUY: 'Buy',
+  SELL: 'Sell',
+  DIVIDEND: 'Dividend',
+  INTEREST_PAYMENT: 'Interest',
+  CUSTOMER_INPAYMENT: 'Deposit',
+  CUSTOMER_INBOUND: 'Deposit',
+  TRANSFER_OUT: 'Withdrawal',
+  TRANSFER_INSTANT_OUTBOUND: 'Withdrawal',
+};
+
+function txTypeLabel(type) {
+  const key = String(type || '');
+  if (TX_TYPE_LABELS[key]) return TX_TYPE_LABELS[key];
+  return key.toLowerCase().replace(/_/g, ' ').replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
 }
 
 async function loadActivity() {
@@ -1118,7 +1135,7 @@ async function loadActivity() {
   ].map(([label, value]) => `<span class="summary-chip">${label} <strong>${value}</strong></span>`).join('');
 
   fillSelect($('#txAccount'), state.facets.accounts, state.tx.account, 'All accounts');
-  fillSelect($('#txType'), state.facets.types, state.tx.type, 'All types');
+  fillSelect($('#txType'), state.facets.types, state.tx.type, 'All types', txTypeLabel);
   await loadTransactions();
 }
 
@@ -1155,7 +1172,7 @@ function renderTransactions(rows) {
           : '—';
         return `<tr>
           <td class="num" title="${esc(tx.datetime || tx.date)}">${esc(dateTime(tx.datetime || tx.date))}</td>
-          <td><span class="tx-type ${txTypeClass(type)}">${esc(type.replace(/_/g, ' '))}</span></td>
+          <td><span class="tx-type ${txTypeClass(type)}">${esc(txTypeLabel(type))}</span></td>
           <td><div class="asset-cell"><div class="asset-avatar">${esc(initials(tx.name || type))}</div><div><strong>${esc(tx.name || '—')}</strong><span class="ticker-tag">${esc(tx.symbol || '')}</span></div></div></td>
           <td><span class="badge ${tx.account_type === 'PEA' ? 'positive' : 'neutral'} sm">${esc(tx.account_type || 'DEFAULT')}</span></td>
           <td class="right num">${isNum(tx.shares) && tx.shares ? formatShares(tx.shares) : '—'}</td>
@@ -1228,13 +1245,18 @@ function renderImportReport(report, actual) {
     <div class="report-stat ${errors > 0 ? 'bad' : ''}"><span>Errors</span><strong>${errors}</strong></div>
   </div>`);
 
+  if (report.essentials_only) {
+    const filtered = report.filtered_out || 0;
+    parts.push(`<div class="muted" style="margin-bottom:8px">Essentials-only import: private metadata removed${filtered ? ` · <strong>${filtered}</strong> non-portfolio row${filtered === 1 ? '' : 's'} skipped` : ''}.</div>`);
+  }
+
   if (report.date_min || report.date_max) {
     parts.push(`<div class="muted" style="margin-bottom:8px">Date range: <strong>${esc(dateLong(report.date_min))}</strong> → <strong>${esc(dateLong(report.date_max))}</strong> · ${(report.instruments || []).length} instrument${(report.instruments || []).length === 1 ? '' : 's'}${report.accounts ? ' · accounts: ' + esc(Object.keys(report.accounts).join(', ')) : ''}</div>`);
   }
 
   if ((report.duplicate_samples || []).length) {
     parts.push(`<div class="report-section"><h4>Duplicate rows skipped (already imported)</h4><ul class="report-list">${report.duplicate_samples.map((d) =>
-      `<li>${esc(dateLong(d.date))} · <strong>${esc(String(d.type || '').replace(/_/g, ' '))}</strong> · ${esc(d.name || '—')}${d.symbol ? ' <span class="ticker-tag">' + esc(d.symbol) + '</span>' : ''} · ${signedMoney(d.amount)}</li>`
+      `<li>${esc(dateLong(d.date))} · <strong>${esc(txTypeLabel(d.type))}</strong> · ${esc(d.name || '—')}${d.symbol ? ' <span class="ticker-tag">' + esc(d.symbol) + '</span>' : ''} · ${signedMoney(d.amount)}</li>`
     ).join('')}</ul>${duplicates > report.duplicate_samples.length ? `<div class="muted" style="margin-top:5px">…and ${duplicates - report.duplicate_samples.length} more duplicates.</div>` : ''}</div>`);
   }
 
@@ -1256,15 +1278,22 @@ function renderImportReport(report, actual) {
   container.innerHTML = parts.join('');
 }
 
+function importEssentialsOnly() {
+  return !!($('#essentialsOnlyCheck') && $('#essentialsOnlyCheck').checked);
+}
+
 async function previewImport() {
   const text = ($('#csvText') && $('#csvText').value) || '';
   if (!text.trim()) { toast('Drop a CSV file or paste CSV text first', true); return; }
   const replace = !!( $('#replaceCheck') && $('#replaceCheck').checked);
+  const essentialsOnly = importEssentialsOnly();
   const previewBtn = $('#previewBtn');
   const importBtn = $('#importBtn');
   if (previewBtn) { previewBtn.disabled = true; previewBtn.textContent = 'Checking…'; }
   try {
-    const report = await api('/api/import/preview', { method: 'POST', body: { csv: text, replace } });
+    const report = await api('/api/import/preview', {
+      method: 'POST', body: { csv: text, replace, essentials_only: essentialsOnly },
+    });
     state.importPreview = report;
     renderImportReport(report, false);
     if (importBtn) {
@@ -1285,10 +1314,17 @@ async function doImport() {
   const text = ($('#csvText') && $('#csvText').value) || '';
   if (!text.trim()) { toast('Nothing to import', true); return; }
   const replace = !!($('#replaceCheck') && $('#replaceCheck').checked);
+  const essentialsOnly = importEssentialsOnly();
   const btn = $('#importBtn');
   if (btn) { btn.disabled = true; btn.textContent = 'Importing…'; }
   try {
-    const report = await api('/api/import', { method: 'POST', body: { csv: text, filename: state.importFilename || 'upload.csv', replace } });
+    const report = await api('/api/import', {
+      method: 'POST',
+      body: {
+        csv: text, filename: state.importFilename || 'upload.csv', replace,
+        essentials_only: essentialsOnly,
+      },
+    });
     state.importPreview = null;
     renderImportReport(report, true);
     if (btn) { btn.disabled = true; btn.textContent = 'Import'; }
@@ -1302,6 +1338,39 @@ async function doImport() {
   } catch (err) {
     toast(err.message, true);
     if (btn) { btn.disabled = false; btn.textContent = 'Import'; }
+  }
+}
+
+async function addManualTransaction(event) {
+  event.preventDefault();
+  const btn = $('#manualAddBtn');
+  const payload = {
+    date: ($('#manualDate') && $('#manualDate').value) || '',
+    type: ($('#manualType') && $('#manualType').value) || '',
+    account_type: ($('#manualAccount') && $('#manualAccount').value) || '',
+    symbol: (($('#manualTicker') && $('#manualTicker').value) || '').trim(),
+    asset_class: ($('#manualAsset') && $('#manualAsset').value) || '',
+    shares: ($('#manualShares') && $('#manualShares').value) || '',
+    price: ($('#manualPrice') && $('#manualPrice').value) || '',
+    amount: ($('#manualAmount') && $('#manualAmount').value) || '',
+  };
+  if (btn) { btn.disabled = true; btn.textContent = 'Adding…'; }
+  try {
+    const data = await api('/api/transactions', { method: 'POST', body: payload });
+    const tx = data.transaction || {};
+    toast(`${txTypeLabel(tx.type)} added${tx.symbol ? ' · ' + tx.symbol : ''}`);
+    for (const selector of ['#manualTicker', '#manualShares', '#manualPrice', '#manualAmount']) {
+      const input = $(selector);
+      if (input) input.value = '';
+    }
+    state.summary = null;
+    await refreshState();
+    await loadActivity();
+    if (state.refresh && state.refresh.running) startPolling();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Add transaction'; }
   }
 }
 
@@ -1560,8 +1629,14 @@ function bindEvents() {
   $('#replaceCheck').addEventListener('change', () => {
     if (($('#csvText').value || '').trim()) previewImport();
   });
+  $('#essentialsOnlyCheck').addEventListener('change', () => {
+    if (($('#csvText').value || '').trim()) previewImport();
+  });
   $('#previewBtn').addEventListener('click', previewImport);
   $('#importBtn').addEventListener('click', doImport);
+
+  // Manual transaction
+  $('#manualTxForm').addEventListener('submit', addManualTransaction);
 
   // Compare
   $('#compareForm').addEventListener('submit', (event) => {
@@ -1660,6 +1735,11 @@ function bindEvents() {
 async function init() {
   setupCharts();
   bindEvents();
+  const manualDate = $('#manualDate');
+  if (manualDate && !manualDate.value) {
+    const now = new Date();
+    manualDate.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  }
   try {
     await refreshState();
   } catch (err) {
