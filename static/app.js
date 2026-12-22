@@ -1365,7 +1365,7 @@ async function addManualTransaction(event) {
     }
     state.summary = null;
     await refreshState();
-    await loadActivity();
+    if (state.route === 'activity') await loadActivity();
     if (state.refresh && state.refresh.running) startPolling();
   } catch (err) {
     toast(err.message, true);

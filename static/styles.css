@@ -498,25 +498,18 @@ tr.row-warning td { background: #fffbeb; }
 /* Manual transaction ----------------------------------------------------- */
 .manual-tx-form {
   display: grid;
-  grid-template-columns: 1.15fr 1fr .9fr 1.4fr 1fr .85fr .95fr .95fr auto;
-  gap: 10px;
-  align-items: end;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  max-width: 560px;
 }
-.manual-tx-form label { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.manual-tx-form label > span { font-size: 11.5px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+.manual-tx-form label { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.manual-tx-form label > span { font-size: 12px; font-weight: 600; color: var(--ink-2); }
 .manual-tx-form input, .manual-tx-form select {
-  height: 34px; width: 100%; min-width: 0; border: 1px solid var(--line);
-  border-radius: 8px; padding: 0 8px; background: #fff; outline: none; font-size: 12.5px;
+  height: 38px; width: 100%; min-width: 0; border: 1px solid var(--line);
+  border-radius: 9px; padding: 0 11px; background: #fff; outline: none; font-size: 13px;
 }
 .manual-tx-form input:focus, .manual-tx-form select:focus { border-color: #a5b4fc; box-shadow: 0 0 0 3px rgba(99, 102, 241, .12); }
-.manual-tx-form .btn { height: 34px; padding: 0 14px; white-space: nowrap; }
-@media (max-width: 1180px) {
-  .manual-tx-form { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-}
-@media (max-width: 760px) {
-  .manual-tx-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .manual-tx-form .btn { grid-column: 1 / -1; width: 100%; }
-}
+.manual-tx-form .btn { height: 38px; padding: 0 18px; justify-self: start; white-space: nowrap; }
 .demo-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); flex-wrap: wrap; }
 .report-body { min-height: 120px; }
 .placeholder { color: var(--muted); font-size: 13px; padding: 16px 0; }
