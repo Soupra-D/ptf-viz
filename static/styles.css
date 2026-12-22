@@ -471,7 +471,15 @@ tr.row-warning td { background: #fffbeb; }
 .notes li::marker { color: var(--accent); }
 
 /* Import ----------------------------------------------------------------- */
-.import-grid { grid-template-columns: 1.15fr 1fr; }
+.import-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+}
+.import-grid > .card { display: flex; flex-direction: column; min-width: 0; }
+.import-grid #importReportCard .report-body { flex: 1; display: flex; flex-direction: column; }
+.import-grid #importReport > .placeholder {
+  flex: 1; display: grid; place-items: center; text-align: center; padding: 24px 12px;
+}
 .dropzone {
   border: 1.5px dashed #cbd5e1; border-radius: 14px; padding: 28px 18px;
   text-align: center; background: #fbfcff; transition: all .15s; cursor: pointer;
@@ -491,8 +499,34 @@ tr.row-warning td { background: #fffbeb; }
 }
 .csv-text:focus { border-color: #a5b4fc; box-shadow: 0 0 0 3px rgba(99, 102, 241, .12); }
 .import-options { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+.import-checks { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 .check { display: flex; align-items: center; gap: 7px; color: var(--ink-2); font-size: 12.5px; cursor: pointer; }
-.check input { accent-color: var(--accent); width: 15px; height: 15px; }
+.check input { accent-color: var(--accent); width: 15px; height: 15px; flex: none; }
+
+/* Manual transaction ----------------------------------------------------- */
+.manual-tx-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  align-items: flex-end;
+}
+.manual-tx-form label { display: flex; flex-direction: column; gap: 4px; flex: 1 1 100px; min-width: 0; }
+.manual-tx-form label:nth-child(1) { flex: 0 1 140px; }
+.manual-tx-form label:nth-child(4) { flex: 2 1 160px; }
+.manual-tx-form label > span { font-size: 11px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+.manual-tx-form label > small { font-size: 10px; line-height: 1.25; color: var(--muted); min-height: 2.5em; }
+.manual-tx-form input, .manual-tx-form select {
+  height: 34px; width: 100%; min-width: 0; border: 1px solid var(--line);
+  border-radius: 8px; padding: 0 9px; background: #fff; outline: none; font-size: 12.5px;
+}
+.manual-tx-form input:focus, .manual-tx-form select:focus { border-color: #a5b4fc; box-shadow: 0 0 0 3px rgba(99, 102, 241, .12); }
+.manual-tx-form .btn { height: 34px; padding: 0 14px; flex: 0 0 auto; white-space: nowrap; }
+@media (max-width: 620px) {
+  .manual-tx-form label, .manual-tx-form label:nth-child(1), .manual-tx-form label:nth-child(4) {
+    flex: 1 1 calc(50% - 5px);
+  }
+  .manual-tx-form .btn { flex: 1 1 100%; width: 100%; }
+}
 .demo-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); flex-wrap: wrap; }
 .report-body { min-height: 120px; }
 .placeholder { color: var(--muted); font-size: 13px; padding: 16px 0; }
@@ -595,8 +629,15 @@ tr.row-warning td { background: #fffbeb; }
 #holdingsTable th button { background:none; border:none; padding:0; font:inherit; color:inherit; text-transform:inherit; }
 #columnOrder button { padding:3px 7px; border:1px solid #cbd5e1; background:transparent; color:inherit; border-radius:5px; }
 #columnOrder button:disabled { opacity:.35; cursor:default; }
-.hero-totals { display:flex; flex-wrap:wrap; gap:1.25rem 2rem; }
-.hero-totals .hero-value { font-size:clamp(1.5rem, 2.4vw, 2.25rem); }
+.hero-totals { display:flex; flex-direction:column; align-items:stretch; gap:12px; }
+.hero-total { padding-bottom:12px; border-bottom:1px solid rgba(255, 255, 255, .16); }
+.hero-total .hero-label { color: #fff; }
+.hero-total .hero-value { font-size:clamp(1.75rem, 2.8vw, 2.5rem); }
+.hero-buckets {
+  display:grid; grid-template-columns:repeat(auto-fit, minmax(84px, 1fr));
+  gap:10px 18px;
+}
+.hero-buckets .hero-value { font-size:clamp(1.05rem, 1.8vw, 1.5rem); overflow-wrap:anywhere; }
 
 /* Stock quality screen ---------------------------------------------------- */
 .stock-search-card { padding:18px 20px; }

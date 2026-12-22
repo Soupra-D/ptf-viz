@@ -374,6 +374,137 @@ class ApiTest(TempDbTestCase):
         self.assertEqual((latest["filename"], latest["rows_imported"], latest["rows_duplicate"]), ("sample.csv", 0, 3))
         self.assertEqual((first["filename"], first["rows_imported"], first["rows_duplicate"]), ("sample.csv", 3, 0))
 
+    def test_import_essentials_only_option(self) -> None:
+        rows = sample_rows()
+        rows[1] = {
+            **rows[1],
+            "counterparty_name": "Broker",
+            "counterparty_iban": "DE123456",
+            "payment_reference": "Order 42",
+            "mcc_code": "6011",
+        }
+        rows.append({
+            "datetime": day(10) + "T10:00:00.000Z", "date": day(10),
+            "account_type": "DEFAULT", "category": "CASH", "type": "CARD_TRANSACTION",
+            "name": "Coffee shop", "amount": -4.5, "currency": "EUR",
+            "counterparty_name": "Cafe", "mcc_code": "5814",
+            "transaction_id": "TEST-CARD",
+        })
+        text = make_csv(rows)
+
+        status, preview, _ = self.call(
+            "POST", "/api/import/preview", {"csv": text, "essentials_only": True, "replace": False}
+        )
+        self.assertEqual(status, 200, preview)
+        self.assertTrue(preview["essentials_only"])
+        self.assertEqual(preview["filtered_out"], 1)
+        self.assertEqual(preview["parsed"], 3)
+        self.assertEqual(db.count_transactions(), 0)
+
+        status, report, _ = self.call("POST", "/api/import", {
+            "csv": text, "filename": "essentials.csv",
+            "essentials_only": True, "replace": False,
+        })
+        self.assertEqual(status, 200, report)
+        self.assertEqual(report["imported"], 3)
+        self.assertEqual(report["filtered_out"], 1)
+        status, data, _ = self.call("GET", "/api/transactions?limit=50")
+        self.assertEqual(data["total"], 3)
+        self.assertNotIn("CARD_TRANSACTION", {r["type"] for r in data["rows"]})
+        buy = next(r for r in data["rows"] if r["transaction_id"] == "TEST-BUY")
+        self.assertEqual(buy["type"], "BUY")
+        self.assertEqual(buy["counterparty_name"], "")
+        self.assertEqual(buy["counterparty_iban"], "")
+        self.assertEqual(buy["payment_reference"], "")
+        self.assertIsNone(buy["mcc_code"])
+
+        # Explicit false keeps the full behavior, including metadata and card rows.
+        status, full, _ = self.call("POST", "/api/import", {
+            "csv": text, "filename": "full.csv",
+            "essentials_only": False, "replace": True,
+        })
+        self.assertEqual(status, 200, full)
+        self.assertEqual(full["imported"], 4)
+        self.assertFalse(full["essentials_only"])
+        self.assertEqual(full["filtered_out"], 0)
+        status, data, _ = self.call("GET", "/api/transactions?type=CARD_TRANSACTION")
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["rows"][0]["counterparty_name"], "Cafe")
+
+        status, data, _ = self.call(
+            "POST", "/api/import", {"csv": text, "essentials_only": "maybe"}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("essentials_only", data["error"])
+
+    def test_manual_transaction_endpoint_labels_and_validation(self) -> None:
+        status, data, _ = self.call("POST", "/api/transactions", {
+            "date": day(5), "type": "Sell", "account_type": "CTO",
+            "ticker": "aapl", "asset_class": "Stock", "shares": 2, "price": 150,
+        })
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["imported"], 1)
+        tx = data["transaction"]
+        self.assertEqual(tx["type"], "SELL")
+        self.assertEqual(tx["account_type"], "DEFAULT")
+        self.assertEqual(tx["symbol"], "AAPL")
+        self.assertEqual(tx["shares"], 2.0)
+        self.assertEqual(tx["price"], 150.0)
+        self.assertEqual(tx["amount"], 300.0)
+        self.assertEqual(tx["cash_flow"], 300.0)
+
+        status, data, _ = self.call("POST", "/api/transactions/manual", {
+            "date": day(4), "type": "Buy", "account_type": "PEA",
+            "ticker": "BTC", "asset_class": "Crypto", "shares": 0.5, "price": 20000,
+        })
+        self.assertEqual(status, 200, data)
+        tx = data["transaction"]
+        self.assertEqual(tx["type"], "BUY")
+        self.assertEqual(tx["account_type"], "PEA")
+        self.assertEqual(tx["symbol"], "BTC")
+        self.assertEqual(tx["asset_class"], "CRYPTO")
+        self.assertEqual(tx["amount"], -10000.0)
+
+        status, data, _ = self.call("POST", "/api/transactions", {
+            "date": day(3), "type": "BUY", "ticker": "MSFT",
+            "shares": 2, "amount": 800, "asset_class": "Stock",
+        })
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["transaction"]["price"], 400.0)
+        self.assertEqual(data["transaction"]["amount"], -800.0)
+
+        status, data, _ = self.call("POST", "/api/transactions", {
+            "date": day(2), "type": "Deposit", "account_type": "CTO", "amount": 1000,
+        })
+        self.assertEqual(status, 200, data)
+        tx = data["transaction"]
+        self.assertEqual(tx["type"], "CUSTOMER_INPAYMENT")
+        self.assertEqual(tx["symbol"], "")
+        self.assertEqual(tx["external_flow"], 1000.0)
+
+        status, data, _ = self.call("GET", "/api/transactions?limit=50")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["total"], 4)
+        self.assertEqual(
+            {row["type"] for row in data["rows"]},
+            {"SELL", "BUY", "CUSTOMER_INPAYMENT"},
+        )
+        self.assertEqual(db.get_instruments()["AAPL"]["asset_class"], "STOCK")
+        self.assertEqual(db.get_instruments()["BTC"]["asset_class"], "CRYPTO")
+
+        bad_cases = [
+            ({"type": "Teleport", "amount": 10}, "Unsupported"),
+            ({"type": "Sell", "shares": 1, "price": 10}, "Ticker"),
+            ({"type": "Buy", "ticker": "AAPL", "shares": "abc", "price": 10}, "Shares"),
+            ({"type": "Deposit"}, "positive amount"),
+            ({"type": "Buy", "ticker": "AAPL", "shares": 1, "price": 10, "account": "ISA"}, "account_type"),
+            ({"type": "Buy", "ticker": "AAPL", "shares": 1, "price": 10, "date": "bad"}, "date"),
+        ]
+        for body, needle in bad_cases:
+            status, data, _ = self.call("POST", "/api/transactions", body)
+            self.assertEqual(status, 400, body)
+            self.assertIn(needle, data["error"])
+
     def test_summary_performance_holdings_and_instruments_after_seed(self) -> None:
         self.import_sample()
         self.seed_sample_market()

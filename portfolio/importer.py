@@ -12,8 +12,10 @@ import csv
 import hashlib
 import io
 import json
+import math
 import re
-from datetime import datetime, timezone
+import uuid
+from datetime import date, datetime, timezone
 from typing import Any
 
 from . import db
@@ -51,6 +53,51 @@ EXTERNAL_OUT_TYPES = {
 IN_KIND_TYPES = {"STOCKPERK", "FREE_RECEIPT", "FREE_DELIVERY"}
 TRADE_TYPES = {"BUY", "SELL", "IPO_SUBSCRIPTION"}
 CORPORATE_TYPES = {"SPLIT", "MERGER"}
+
+# Row types that contribute to investment performance and cash funding.
+# Card spending and bank direct debits are account activity, not portfolio
+# events, so the optional essentials-only import drops them.
+ESSENTIAL_TYPES = {
+    "BUY", "SELL", "DIVIDEND", "INTEREST_PAYMENT", "IPO_SUBSCRIPTION",
+    "CUSTOMER_INPAYMENT", "CUSTOMER_INBOUND", "TRANSFER_IN",
+    "TRANSFER_INSTANT_INBOUND", "TRANSFER_INBOUND", "TRANSFER_OUT",
+    "TRANSFER_INSTANT_OUTBOUND", "REFERRAL", "BENEFITS_SAVEBACK",
+    "STOCKPERK", "FREE_RECEIPT", "FREE_DELIVERY", "SPLIT", "MERGER",
+    "GIFT", "TAX_OPTIMIZATION",
+}
+ESSENTIAL_STRIP_FIELDS = (
+    "category", "original_amount", "counterparty_name", "counterparty_iban",
+    "payment_reference", "mcc_code",
+)
+
+MANUAL_TYPE_ALIASES = {
+    "BUY": "BUY",
+    "SELL": "SELL",
+    "DIVIDEND": "DIVIDEND",
+    "INTEREST": "INTEREST_PAYMENT",
+    "INTEREST_PAYMENT": "INTEREST_PAYMENT",
+    "DEPOSIT": "CUSTOMER_INPAYMENT",
+    "INPAYMENT": "CUSTOMER_INPAYMENT",
+    "CUSTOMER_INPAYMENT": "CUSTOMER_INPAYMENT",
+    "WITHDRAWAL": "TRANSFER_OUT",
+    "WITHDRAW": "TRANSFER_OUT",
+    "TRANSFER_OUT": "TRANSFER_OUT",
+}
+MANUAL_ACCOUNT_ALIASES = {
+    "CTO": "DEFAULT",
+    "DEFAULT": "DEFAULT",
+    "PEA": "PEA",
+}
+MANUAL_ASSET_ALIASES = {
+    "STOCK": "STOCK",
+    "EQUITY": "STOCK",
+    "SHARE": "STOCK",
+    "SHARES": "STOCK",
+    "FUND": "FUND",
+    "ETF": "FUND",
+    "CRYPTO": "CRYPTO",
+    "CRYPTOCURRENCY": "CRYPTO",
+}
 
 HEADER_ALIASES = {
     "transaction_type": "type",
@@ -181,11 +228,12 @@ def _find_header(text: str) -> tuple[int, str]:
     )
 
 
-def parse_csv(text: str) -> tuple[list[dict], list[dict], dict]:
+def parse_csv(text: str, essentials_only: bool = False) -> tuple[list[dict], list[dict], dict]:
     """Parse a CSV export into normalised transaction rows.
 
     Returns ``(rows, errors, meta)``.  Errors are per-line and do not stop the
-    import; valid rows are still usable.
+    import; valid rows are still usable.  With ``essentials_only`` only
+    portfolio-relevant row types are kept and private metadata is stripped.
     """
     if text.startswith("\ufeff"):
         text = text[1:]
@@ -201,21 +249,29 @@ def parse_csv(text: str) -> tuple[list[dict], list[dict], dict]:
 
     rows: list[dict] = []
     errors: list[dict] = []
+    filtered_rows = 0
     for line_no, values in enumerate(reader, start=header_index + 2):
         if not values or not any(str(v).strip() for v in values):
             continue
         raw = {headers[i]: values[i] for i in range(min(len(headers), len(values))) if headers[i]}
+        if essentials_only and _upper(raw.get("type")) not in ESSENTIAL_TYPES:
+            filtered_rows += 1
+            continue
         try:
             row = normalise_row(raw)
         except Exception as exc:  # noqa: BLE001 - report per-row errors
             errors.append({"row": line_no, "error": str(exc), "raw": raw})
             continue
+        if essentials_only:
+            row = _essentialize_row(row)
         rows.append(row)
 
     meta = {
         "delimiter": delimiter,
         "header_row": header_index + 1,
         "headers": headers,
+        "essentials_only": essentials_only,
+        "filtered_rows": filtered_rows,
     }
     return rows, errors, meta
 
@@ -335,8 +391,9 @@ def _report_shell(rows: list[dict], errors: list[dict], meta: dict) -> dict:
                 {"symbol": row["symbol"], "name": row["name"], "asset_class": row["asset_class"]},
             )
         dates.append(row["date"])
+    filtered = int(meta.get("filtered_rows") or 0)
     return {
-        "rows_total": len(rows) + len(errors),
+        "rows_total": len(rows) + len(errors) + filtered,
         "parsed": len(rows),
         "imported": 0,
         "duplicates": 0,
@@ -351,6 +408,8 @@ def _report_shell(rows: list[dict], errors: list[dict], meta: dict) -> dict:
         "instruments": sorted(instruments.values(), key=lambda x: x["symbol"]),
         "meta": meta,
         "error_count": len(errors),
+        "essentials_only": bool(meta.get("essentials_only")),
+        "filtered_out": filtered,
     }
 
 
@@ -415,16 +474,35 @@ def _dedupe(
     return new_rows, report
 
 
-def preview_import(text: str, replace: bool = False) -> dict:
-    rows, errors, meta = parse_csv(text)
+def _essentialize_row(row: dict) -> dict:
+    for field in ESSENTIAL_STRIP_FIELDS:
+        row[field] = None if field == "mcc_code" else (0.0 if field == "original_amount" else "")
+    row["row_hash"] = hashlib.sha256(_canonical_row(row).encode("utf-8")).hexdigest()
+    row["dedup_key"] = (
+        f"tid:{row['transaction_id']}" if row["transaction_id"] else f"row:{row['row_hash']}"
+    )
+    return row
+
+
+def _prepare_rows(text: str, essentials_only: bool = False) -> tuple[list[dict], list[dict], dict]:
+    return parse_csv(text, essentials_only=essentials_only)
+
+
+def preview_import(text: str, replace: bool = False, essentials_only: bool = False) -> dict:
+    rows, errors, meta = _prepare_rows(text, essentials_only=essentials_only)
     existing_keys = set() if replace else db.existing_dedup_keys()
     existing_hashes = set() if replace else db.existing_row_hashes()
     _, report = _dedupe(rows, errors, meta, existing_keys, existing_hashes)
     return report
 
 
-def import_text(text: str, filename: str = "upload.csv", replace: bool = False) -> dict:
-    rows, errors, meta = parse_csv(text)
+def import_text(
+    text: str,
+    filename: str = "upload.csv",
+    replace: bool = False,
+    essentials_only: bool = False,
+) -> dict:
+    rows, errors, meta = _prepare_rows(text, essentials_only=essentials_only)
     if replace:
         db.delete_all_data()
     existing_keys = set() if replace else db.existing_dedup_keys()
@@ -442,3 +520,135 @@ def import_text(text: str, filename: str = "upload.csv", replace: bool = False) 
     db.set_meta("last_import", db.utcnow())
     db.bump_version()
     return report
+
+
+def _manual_text(payload: dict, *keys: str) -> str:
+    for key in keys:
+        value = payload.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _manual_number(value: Any, label: str) -> float | None:
+    if value is None or str(value).strip() == "":
+        return None
+    parsed = parse_number(value)
+    if parsed is None or not math.isfinite(parsed):
+        raise ValueError(f"{label} must be a number.")
+    if parsed < 0:
+        raise ValueError(f"{label} cannot be negative.")
+    return parsed
+
+
+def create_manual_transaction(payload: dict) -> dict:
+    """Validate and store one manually entered transaction."""
+    if not isinstance(payload, dict):
+        raise ValueError("Transaction body must be an object.")
+    raw_type = _manual_text(payload, "type", "transaction_type")
+    if not raw_type:
+        raise ValueError("Transaction type is required.")
+    tx_type = MANUAL_TYPE_ALIASES.get(_upper(raw_type))
+    if not tx_type:
+        raise ValueError(f"Unsupported transaction type: {raw_type!r}")
+
+    raw_account = _manual_text(payload, "account_type", "account") or "DEFAULT"
+    account_type = MANUAL_ACCOUNT_ALIASES.get(_upper(raw_account))
+    if not account_type:
+        raise ValueError("account_type must be CTO/DEFAULT or PEA.")
+
+    symbol = _manual_text(payload, "symbol", "ticker").upper()
+    if tx_type in {"BUY", "SELL", "DIVIDEND"} and not symbol:
+        raise ValueError("Ticker is required for this transaction type.")
+
+    raw_asset = _manual_text(payload, "asset_class", "asset")
+    if raw_asset:
+        asset_class = MANUAL_ASSET_ALIASES.get(_upper(raw_asset))
+        if not asset_class:
+            raise ValueError("asset_class must be Stock, Fund or Crypto.")
+    elif symbol == "BTC":
+        asset_class = "CRYPTO"
+    else:
+        asset_class = "STOCK" if symbol else ""
+    if not symbol and tx_type in {"INTEREST_PAYMENT", "CUSTOMER_INPAYMENT", "TRANSFER_OUT"}:
+        asset_class = ""
+
+    raw_date = _manual_text(payload, "date")
+    raw_datetime = _manual_text(payload, "datetime")
+    if not raw_date and not raw_datetime:
+        raw_date = date.today().isoformat()
+
+    shares = _manual_number(payload.get("shares"), "Shares")
+    price = _manual_number(payload.get("price"), "Price")
+    amount = _manual_number(payload.get("amount"), "Amount")
+    fee = _manual_number(payload.get("fee"), "Fee") or 0.0
+    tax = _manual_number(payload.get("tax"), "Tax") or 0.0
+
+    if tx_type in {"BUY", "SELL"}:
+        if amount is None:
+            if shares is None or price is None:
+                raise ValueError("Enter shares and price, or a total amount with shares or price.")
+            amount = shares * price
+        if shares is None:
+            if price and amount:
+                shares = amount / price
+            else:
+                raise ValueError("Enter shares or a total amount and price.")
+        if price is None:
+            if shares and amount:
+                price = amount / shares
+            else:
+                raise ValueError("Enter price or a total amount and shares.")
+        if shares <= 0:
+            raise ValueError("Shares must be greater than zero for a trade.")
+        if amount <= 0:
+            raise ValueError("Amount must be greater than zero for a trade.")
+    elif tx_type in {"DIVIDEND", "INTEREST_PAYMENT", "CUSTOMER_INPAYMENT", "TRANSFER_OUT"}:
+        if amount is None or amount <= 0:
+            raise ValueError("Enter a positive amount.")
+        shares = shares or 0.0
+        price = price or 0.0
+
+    description = _manual_text(payload, "description")
+    if not description:
+        if tx_type == "BUY":
+            description = f"Bought {shares:g} × {symbol}"
+        elif tx_type == "SELL":
+            description = f"Sold {shares:g} × {symbol}"
+        elif tx_type == "DIVIDEND":
+            description = f"Dividend {symbol}"
+        elif tx_type == "INTEREST_PAYMENT":
+            description = "Interest"
+        elif tx_type == "CUSTOMER_INPAYMENT":
+            description = "Deposit"
+        else:
+            description = "Withdrawal"
+
+    transaction_id = _manual_text(payload, "transaction_id") or f"MANUAL-{uuid.uuid4().hex[:16].upper()}"
+    row = normalise_row({
+        "datetime": raw_datetime,
+        "date": raw_date,
+        "account_type": account_type,
+        "category": _manual_text(payload, "category") or (
+            "TRADING" if tx_type in {"BUY", "SELL"} else "CASH"
+        ),
+        "type": tx_type,
+        "asset_class": asset_class,
+        "name": _manual_text(payload, "name") or symbol or description,
+        "symbol": symbol,
+        "shares": shares if shares is not None else 0.0,
+        "price": price if price is not None else 0.0,
+        "amount": amount if amount is not None else 0.0,
+        "fee": fee,
+        "tax": tax,
+        "currency": _upper(payload.get("currency")) or "EUR",
+        "description": description,
+        "transaction_id": transaction_id,
+    })
+    if row["symbol"]:
+        db.ensure_instrument(row["symbol"], row["name"], row["asset_class"])
+    imported = db.insert_transactions([row])
+    if imported:
+        db.set_meta("last_import", db.utcnow())
+        db.bump_version()
+    return {"ok": True, "imported": imported, "transaction": row}

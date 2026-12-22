@@ -619,6 +619,17 @@ class AuthApiTest(TempDbTestCase):
         self.assertEqual(status, 200)
         self.assertFalse(admin_summary_again["empty"])
 
+        # Manual entries stay in the owning user's database.
+        status, manual, _ = self.call(bob_client, "POST", "/api/transactions", {
+            "type": "Buy", "ticker": "AAPL", "shares": 1, "price": 100,
+        })
+        self.assertEqual(status, 200, manual)
+        self.assertEqual(manual["imported"], 1)
+        status, bob_tx, _ = self.call(bob_client, "GET", "/api/transactions")
+        self.assertEqual((status, bob_tx["total"]), (200, 1))
+        status, admin_tx_again, _ = self.call(admin, "GET", "/api/transactions")
+        self.assertEqual(admin_tx_again["total"], len(sample_rows()))
+
 
 if __name__ == "__main__":
     unittest.main()
