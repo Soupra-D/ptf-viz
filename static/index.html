@@ -349,6 +349,7 @@
             <label>
               <span>Date</span>
               <input id="manualDate" name="date" type="date" required>
+              <small>Trade or payment date.</small>
             </label>
             <label>
               <span>Type</span>
@@ -360,6 +361,7 @@
                 <option value="CUSTOMER_INPAYMENT">Deposit</option>
                 <option value="TRANSFER_OUT">Withdrawal</option>
               </select>
+              <small>Trade or cash event.</small>
             </label>
             <label>
               <span>Account</span>
@@ -367,10 +369,12 @@
                 <option value="DEFAULT">CTO</option>
                 <option value="PEA">PEA</option>
               </select>
+              <small>CTO or PEA bucket.</small>
             </label>
             <label>
               <span>Ticker / ISIN</span>
               <input id="manualTicker" name="symbol" type="text" placeholder="AAPL, BTC, US0378331005" autocomplete="off" spellcheck="false">
+              <small>Symbol or ISIN; needed for Buy, Sell and Dividend.</small>
             </label>
             <label>
               <span>Asset class</span>
@@ -379,18 +383,22 @@
                 <option value="FUND">Fund</option>
                 <option value="CRYPTO">Crypto</option>
               </select>
+              <small>Stock, Fund or Crypto.</small>
             </label>
             <label>
               <span>Shares</span>
               <input id="manualShares" name="shares" type="number" min="0" step="any" placeholder="10">
+              <small>Units traded. Optional if amount and price are entered.</small>
             </label>
             <label>
               <span>Price (EUR)</span>
               <input id="manualPrice" name="price" type="number" min="0" step="any" placeholder="150.00">
+              <small>Price per share. Optional if amount and shares are entered.</small>
             </label>
             <label>
               <span>Amount (EUR)</span>
               <input id="manualAmount" name="amount" type="number" min="0" step="any" placeholder="optional">
+              <small>Total cash value = shares × price. Required for cash types.</small>
             </label>
             <button class="btn primary" id="manualAddBtn" type="submit">Add transaction</button>
           </form>

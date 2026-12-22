@@ -506,6 +506,7 @@ tr.row-warning td { background: #fffbeb; }
 .manual-tx-form label:nth-child(1) { flex: 0 1 140px; }
 .manual-tx-form label:nth-child(4) { flex: 2 1 160px; }
 .manual-tx-form label > span { font-size: 11px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+.manual-tx-form label > small { font-size: 10px; line-height: 1.25; color: var(--muted); min-height: 2.5em; }
 .manual-tx-form input, .manual-tx-form select {
   height: 34px; width: 100%; min-width: 0; border: 1px solid var(--line);
   border-radius: 8px; padding: 0 9px; background: #fff; outline: none; font-size: 12.5px;
