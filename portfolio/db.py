@@ -128,6 +128,17 @@ CREATE TABLE IF NOT EXISTS import_batches (
     report_json TEXT
 );
 
+CREATE TABLE IF NOT EXISTS holding_overrides (
+    bucket TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    shares REAL NOT NULL,
+    average_cost REAL NOT NULL,
+    price REAL NOT NULL,
+    price_currency TEXT NOT NULL DEFAULT 'EUR',
+    updated_at TEXT,
+    PRIMARY KEY (bucket, symbol)
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -387,6 +398,46 @@ def get_instrument(symbol: str) -> dict | None:
     return dict(row) if row else None
 
 
+def get_holding_overrides() -> dict[tuple[str, str], dict]:
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM holding_overrides").fetchall()
+    return {(r["bucket"], r["symbol"]): dict(r) for r in rows}
+
+
+def upsert_holding_override(
+    bucket: str,
+    symbol: str,
+    shares: float,
+    average_cost: float,
+    price: float,
+    price_currency: str,
+) -> dict:
+    now = utcnow()
+    with _write_lock, db() as conn:
+        conn.execute(
+            "INSERT INTO holding_overrides(bucket, symbol, shares, average_cost, price, "
+            "price_currency, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(bucket, symbol) DO UPDATE SET shares = excluded.shares, "
+            "average_cost = excluded.average_cost, price = excluded.price, "
+            "price_currency = excluded.price_currency, updated_at = excluded.updated_at",
+            (bucket, symbol, shares, average_cost, price, price_currency, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM holding_overrides WHERE bucket = ? AND symbol = ?",
+            (bucket, symbol),
+        ).fetchone()
+        override = dict(row)
+        report = {"rows_total": 1, "imported": 1, "web_entry": override}
+        batch_id = conn.execute(
+            "INSERT INTO import_batches(filename, imported_at, rows_total, rows_imported, report_json) "
+            "VALUES ('Web entry', ?, 1, 1, ?)", (now, json.dumps(report)),
+        ).lastrowid
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('last_import', ?)", (now,))
+        conn.execute("INSERT INTO meta(key,value) VALUES ('data_version', '2') "
+                     "ON CONFLICT(key) DO UPDATE SET value = value + 1")
+    return {"ok": True, "imported": 1, "filename": "Web entry", "batch_id": batch_id, "override": override}
+
+
 def upsert_instrument(symbol: str, **fields: Any) -> None:
     if not symbol:
         return
@@ -550,7 +601,7 @@ def get_batches(limit: int = 20) -> list[dict]:
 
 def delete_all_data() -> None:
     with _write_lock, db() as conn:
-        for table in ("transactions", "prices", "splits", "fx_rates", "instruments", "import_batches", "fundamental_cache"):
+        for table in ("transactions", "prices", "splits", "fx_rates", "instruments", "import_batches", "fundamental_cache", "holding_overrides"):
             conn.execute(f"DELETE FROM {table}")
         conn.execute("DELETE FROM sqlite_sequence")
     bump_version()

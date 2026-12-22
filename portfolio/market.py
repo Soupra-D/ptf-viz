@@ -559,6 +559,10 @@ def _refresh_worker(force: bool, key: str | None = None) -> None:
                 for code in (tx.get("original_currency"), tx.get("currency")):
                     if code and code.upper() != "EUR":
                         currencies.add(code.upper())
+            for override in db.get_holding_overrides().values():
+                code = str(override.get("price_currency") or "").upper()
+                if code and code != "EUR":
+                    currencies.add(code)
             for index, symbol in enumerate(symbols, start=1):
                 instrument = db.get_instrument(symbol) or {
                     "symbol": symbol, "name": "", "asset_class": "",

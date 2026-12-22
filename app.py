@@ -21,7 +21,7 @@ import os
 import sys
 import traceback
 import urllib.parse
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -689,6 +689,26 @@ class FolioHandler(BaseHTTPRequestHandler):
             if result.get("imported") and (result.get("transaction") or {}).get("symbol"):
                 market.start_refresh(force=False)
             self._json({**result, "refreshing": market.get_refresh_status()})
+            return
+
+        if path in ("/api/holdings", "/api/holdings/edit"):
+            model = analytics.build_model()
+            if model['empty'] or not any(
+                row['bucket'] == body.get('bucket') and row['symbol'] == body.get('symbol')
+                for row in analytics.holdings_table(model)
+            ):
+                raise ValueError('Holding not found in this portfolio.')
+            currency = str(body.get('price_currency', 'EUR')).upper()
+            if currency not in {'EUR', 'USD', 'JPY'}:
+                raise ValueError('Price currency must be EUR, USD or JPY.')
+            if currency != 'EUR' and not model['ctx']['fx'].get(currency):
+                today = date.today()
+                rates = market.fetch_fx(today - timedelta(days=7), today, {currency})
+                if not rates:
+                    raise ValueError(f'No {currency}/EUR exchange rate available. Try again later.')
+                db.upsert_fx(rates)
+            result = importer.save_holding_override(body)
+            self._json(result)
             return
 
         if path == "/api/demo":

@@ -505,6 +505,23 @@ class ApiTest(TempDbTestCase):
             self.assertEqual(status, 400, body)
             self.assertIn(needle, data["error"])
 
+    def test_holding_edit_and_history(self) -> None:
+        self.import_sample()
+        self.seed_sample_market()
+        db.upsert_fx([{'date': day(0), 'currency': 'JPY', 'rate': 150}])
+        body = {'symbol': 'SYM', 'bucket': 'CTO', 'shares': 3, 'average_cost': 8,
+                'price': 1500, 'price_currency': 'JPY'}
+        path = '/api/holdings/edit'
+        self.assertEqual(self.call('POST', path, body, authenticated=False)[0], 401)
+        self.assertEqual(self.call('POST', path, {**body, 'shares': -1})[0], 400)
+        for _ in range(2):
+            status, result, _ = self.call('POST', path, body)
+            self.assertEqual(status, 200, result)
+        holding = self.call('GET', '/api/holdings')[1]['holdings'][0]
+        self.assertEqual((holding['market_value'], holding['cost'], holding['pnl']), (30, 24, 6))
+        history = self.call('GET', '/api/imports')[1]['batches']
+        self.assertEqual([b['filename'] for b in history], ['Web entry', 'Web entry', 'sample.csv'])
+
     def test_summary_performance_holdings_and_instruments_after_seed(self) -> None:
         self.import_sample()
         self.seed_sample_market()

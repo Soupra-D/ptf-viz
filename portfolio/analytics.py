@@ -131,17 +131,92 @@ def load_context() -> dict:
     prices = db.get_prices()
     splits = db.get_splits()
     fx = db.get_fx()
+    overrides = db.get_holding_overrides()
     return {
         "txs": txs,
         "instruments": instruments,
         "prices": prices,
         "splits": splits,
         "fx": fx,
+        "overrides": overrides,
         "settings": {
             "include_cash": db.get_meta("include_cash", "auto"),
             "risk_free": float(db.get_meta("risk_free", "0") or 0),
             "default_benchmark": db.get_meta("default_benchmark", ""),
         },
+    }
+
+
+def _override_price_eur(ctx: dict, override: dict | None, day: str) -> float | None:
+    if not override or override.get("price") is None:
+        return None
+    price = float(override.get("price") or 0.0)
+    currency = (override.get("price_currency") or "EUR").upper()
+    if currency == "EUR":
+        return price
+    fx_rows = ctx["fx"].get(currency) or []
+    if fx_rows:
+        return price * _Fx(fx_rows).at(day)
+    for tx in reversed(ctx["txs"]):
+        original = (tx.get("original_currency") or "").upper()
+        current = (tx.get("currency") or "").upper()
+        rate = tx.get("fx_rate")
+        if rate and (original == currency or current == currency):
+            return price / float(rate)
+    return price
+
+
+def _symbol_price_info(
+    ctx: dict,
+    symbol: str,
+    end: date,
+    fallback: dict[str, float] | None = None,
+    override: dict | None = None,
+) -> dict:
+    if override and override.get("price") is not None:
+        currency = (override.get("price_currency") or "EUR").upper()
+        price_native = float(override.get("price") or 0.0)
+        return {
+            "price_native": price_native,
+            "price_eur": _override_price_eur(ctx, override, end.isoformat()) or 0.0,
+            "currency": currency,
+            "price_date": None,
+            "day_change": None,
+            "stale": False,
+        }
+    inst = ctx["instruments"].get(symbol) or {}
+    currency = (inst.get("currency") or "EUR").upper()
+    price_native, price_date, day_change = _latest_price(ctx, symbol)
+    stale = False
+    if price_native is None:
+        fallback = fallback if fallback is not None else _price_eur_fallback(ctx["txs"])
+        price_native = fallback.get(symbol, 0.0)
+        price_date = None
+        day_change = None
+        stale = True
+    fx_factor = 1.0
+    if currency != "EUR" and price_native is not None:
+        fx_rows = ctx["fx"].get(currency) or []
+        if fx_rows:
+            fx_factor = _Fx(fx_rows).at(price_date or end.isoformat())
+        else:
+            for tx in reversed(ctx["txs"]):
+                if ((tx.get("original_currency") or "").upper() == currency
+                        and tx.get("fx_rate")):
+                    fx_factor = 1.0 / float(tx["fx_rate"])
+                    break
+    if stale:
+        price_eur = price_native
+        currency = "EUR"
+    else:
+        price_eur = (price_native or 0.0) * fx_factor
+    return {
+        "price_native": price_native,
+        "price_eur": price_eur,
+        "currency": currency,
+        "price_date": price_date,
+        "day_change": day_change,
+        "stale": stale,
     }
 
 
@@ -625,8 +700,67 @@ def build_model(force: bool = False) -> dict:
         "cto_sim": cto_sim,
         "market_dates": market_dates,
     }
+    _apply_holding_overrides(model, ctx, end)
     _model_cache[cache_key] = model
     return model
+
+
+def _apply_holding_overrides(model: dict, ctx: dict, end: date) -> None:
+    """Apply row-level holding edits to each bucket's current snapshot."""
+    overrides = ctx.get("overrides") or {}
+    if not overrides:
+        return
+    sources = {
+        "CTO": model["cto_sim"],
+        "PEA": model["pea"],
+        "BTC": model["btc"],
+    }
+    fallback = _price_eur_fallback(ctx["txs"])
+    for (bucket, symbol), override in overrides.items():
+        source = sources.get(bucket)
+        if not source:
+            continue
+        current_shares = float(source["positions"].get(symbol, 0.0) or 0.0)
+        current_cost = float(source["cost"].get(symbol, 0.0) or 0.0)
+        shares = (
+            float(override["shares"])
+            if override.get("shares") is not None else current_shares
+        )
+        if override.get("average_cost") is not None:
+            average_cost = float(override["average_cost"])
+        else:
+            average_cost = current_cost / current_shares if current_shares else 0.0
+        target_cost = shares * average_cost
+
+        current_info = _symbol_price_info(ctx, symbol, end, fallback)
+        current_price_eur = float(current_info.get("price_eur") or 0.0)
+        target_price_eur = current_price_eur
+        if override.get("price") is not None:
+            target_price_eur = _override_price_eur(ctx, override, end.isoformat()) or 0.0
+        delta = shares * target_price_eur - current_shares * current_price_eur
+
+        if abs(shares) < 1e-12:
+            source["positions"].pop(symbol, None)
+            source["cost"].pop(symbol, None)
+        else:
+            source["positions"][symbol] = shares
+            source["cost"][symbol] = target_cost
+
+        targets = [source, model["total"]]
+        if bucket == "CTO":
+            targets.append(model["cto"])
+        for series in targets:
+            if series.get("value"):
+                series["value"][-1] += delta
+            if series.get("holdings"):
+                series["holdings"][-1] += delta
+            if len(series['value']) > 1:
+                previous = series['value'][-2]
+                denominator = previous + series['external'][-1]
+                ret = series['value'][-1] / denominator - 1 if min(previous, denominator) > 0.01 else 0
+                series['daily_return'][-1] = ret if math.isfinite(ret) and abs(ret) <= 5 else 0
+                series['twr'][-1] = series['twr'][-2] * (1 + series['daily_return'][-1])
+    model["cto_pea"] = _combine_series([model["cto"], model["pea"]])
 
 
 # ---------------------------------------------------------------------------
@@ -810,6 +944,7 @@ def holdings_table(model: dict) -> list[dict]:
     cto = model["cto_sim"]
     instruments = ctx["instruments"]
     fallback = _price_eur_fallback(ctx["txs"])
+    overrides = ctx.get("overrides") or {}
     total_value = total["value"][-1] if total["value"] else 0.0
 
     symbols = set(cto["positions"]) | set(pea["positions"]) | set(btc["positions"])
@@ -822,30 +957,6 @@ def holdings_table(model: dict) -> list[dict]:
         btc_cost = btc["cost"].get(symbol, 0.0)
         cto_cost = cto["cost"].get(symbol, 0.0)
         inst = instruments.get(symbol) or {}
-        currency = (inst.get("currency") or "EUR").upper()
-        price_native, price_date, day_change = _latest_price(ctx, symbol)
-        stale = False
-        if price_native is None:
-            price_native = fallback.get(symbol, 0.0)
-            price_date = None
-            day_change = None
-            stale = True
-        fx_factor = 1.0
-        if currency != "EUR" and price_native is not None:
-            fx_rows = ctx["fx"].get(currency) or []
-            if fx_rows:
-                fx_factor = _Fx(fx_rows).at(price_date or model["end"].isoformat())
-            else:
-                # Last transaction FX as a fallback.
-                for tx in reversed(ctx["txs"]):
-                    if (tx.get("original_currency") or "").upper() == currency and tx.get("fx_rate"):
-                        fx_factor = 1.0 / float(tx["fx_rate"])
-                        break
-        if stale:
-            price_eur = price_native
-            currency = "EUR"
-        else:
-            price_eur = (price_native or 0.0) * fx_factor
 
         for bucket, shares, cost in (
             ("CTO", cto_shares, cto_cost),
@@ -854,6 +965,14 @@ def holdings_table(model: dict) -> list[dict]:
         ):
             if abs(shares) < 1e-9:
                 continue
+            override = overrides.get((bucket, symbol))
+            price_info = _symbol_price_info(ctx, symbol, model["end"], fallback, override)
+            price_native = price_info["price_native"]
+            price_eur = price_info["price_eur"]
+            currency = price_info["currency"]
+            price_date = price_info["price_date"]
+            day_change = price_info["day_change"]
+            stale = price_info["stale"]
             market_value = shares * price_eur
             average_cost = cost / shares if shares else 0.0
             pnl = market_value - cost
@@ -877,6 +996,7 @@ def holdings_table(model: dict) -> list[dict]:
                 "yahoo_symbol": inst.get("yahoo_symbol"),
                 "status": inst.get("status") or "pending",
                 "stale": stale,
+                "manual": bool(override),
             })
     rows.sort(key=lambda row: row["market_value"], reverse=True)
     return rows
