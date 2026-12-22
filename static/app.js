@@ -1068,11 +1068,47 @@ function renderHoldingsTable() {
     return `<th class="${i > 1 ? 'right' : ''}" ${active ? `aria-sort="${direction}"` : ''}>${sortKeys[i] ? `<button data-sort="${i}">${columnNames[i]} ${arrow}</button>` : columnNames[i]}</th>`;
   });
   container.innerHTML = `<table class="data">
-    <thead><tr>${headers.join('')}</tr></thead>
+    <thead><tr>${headers.join('')}<th>Action</th></tr></thead>
     <tbody>${rows.map((r) => holdingsRowHtml(r, true)).join('')}</tbody></table>`;
   for (const row of container.querySelectorAll('tbody tr')) {
     const cells = Array.from(row.cells);
     row.replaceChildren(...columnOrder.map(i => cells[i]));
+    const holding = rows[row.sectionRowIndex];
+    const action = row.insertCell();
+    action.innerHTML = `<button type="button" class="btn ghost small">Edit</button>${holding.manual ? ' · Web entry' : ''}`;
+    action.firstChild.onclick = () => {
+      container.querySelector('.holding-editor')?.remove();
+      const editor = row.parentElement.insertRow(row.sectionRowIndex + 1);
+      editor.className = 'holding-editor';
+      const cell = editor.insertCell();
+      cell.colSpan = row.cells.length;
+      const currencies = ['EUR', 'USD', 'JPY'];
+      const currency = currencies.includes(holding.currency) ? holding.currency : 'EUR';
+      const fields = [['shares', 'Shares', holding.shares], ['average_cost', 'Average cost (EUR)', holding.average_cost],
+        ['price', 'Price', currency === holding.currency ? holding.price_native : holding.price_eur]];
+      cell.innerHTML = `<form class="row-actions wrap">${fields.map(([name, label, value]) =>
+        `<label class="field">${label}<input type="number" min="0" step="any" required name="${name}" value="${esc(value)}"></label>`).join('')}
+        <label class="field">Price currency<select name="price_currency">${currencies.map(code => `<option ${code === currency ? 'selected' : ''}>${code}</option>`).join('')}</select></label>
+        <button class="btn primary" type="submit">Save</button><button class="btn ghost" type="button">Cancel</button></form>`;
+      const form = cell.firstElementChild;
+      form.querySelector('input').focus();
+      form.querySelector('[type=button]').onclick = () => editor.remove();
+      form.onsubmit = async event => {
+        event.preventDefault();
+        const save = form.querySelector('[type=submit]');
+        if (save.disabled) return;
+        save.disabled = true;
+        try {
+          const body = {...Object.fromEntries(new FormData(form)), symbol: holding.symbol, bucket: holding.bucket};
+          await api('/api/holdings/edit', {method: 'POST', body});
+          editor.remove();
+          state.summary = null;
+          toast('Holding saved as Web entry');
+          await loadHoldings();
+        } catch (err) { toast(err.message, true); }
+        finally { save.disabled = false; }
+      };
+    };
   }
   container.querySelector('thead').onclick = event => {
     const button = event.target.closest('[data-sort]');

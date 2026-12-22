@@ -98,6 +98,24 @@ MANUAL_ASSET_ALIASES = {
     "CRYPTO": "CRYPTO",
     "CRYPTOCURRENCY": "CRYPTO",
 }
+OVERRIDE_BUCKET_ALIASES = {
+    "CTO": "CTO",
+    "DEFAULT": "CTO",
+    "PEA": "PEA",
+    "BTC": "BTC",
+}
+OVERRIDE_CURRENCY_ALIASES = {
+    "EUR": "EUR",
+    "EURO": "EUR",
+    "EUROS": "EUR",
+    "€": "EUR",
+    "USD": "USD",
+    "US$": "USD",
+    "$": "USD",
+    "JPY": "JPY",
+    "YEN": "JPY",
+    "¥": "JPY",
+}
 
 HEADER_ALIASES = {
     "transaction_type": "type",
@@ -652,3 +670,37 @@ def create_manual_transaction(payload: dict) -> dict:
         db.set_meta("last_import", db.utcnow())
         db.bump_version()
     return {"ok": True, "imported": imported, "transaction": row}
+
+
+def save_holding_override(payload: dict) -> dict:
+    """Validate and store one row-level holding edit as a Web entry."""
+    if not isinstance(payload, dict):
+        raise ValueError("Holding edit body must be an object.")
+    raw_bucket = _manual_text(payload, "bucket", "account_type", "account", "scope")
+    bucket = OVERRIDE_BUCKET_ALIASES.get(_upper(raw_bucket))
+    if not bucket:
+        raise ValueError("bucket must be CTO/DEFAULT, PEA or BTC.")
+    symbol = _manual_text(payload, "symbol", "ticker").upper()
+    if not symbol:
+        raise ValueError("symbol is required.")
+
+    shares = _manual_number(payload.get("shares"), "Shares")
+    average_cost = _manual_number(
+        payload.get("average_cost", payload.get("avg_cost")), "Avg cost"
+    )
+    price = _manual_number(payload.get("price"), "Price")
+    if shares is None:
+        raise ValueError("Shares is required.")
+    if average_cost is None:
+        raise ValueError("Avg cost is required.")
+    if price is None:
+        raise ValueError("Price is required.")
+
+    raw_currency = _manual_text(payload, "price_currency") or "EUR"
+    currency = OVERRIDE_CURRENCY_ALIASES.get(_upper(raw_currency))
+    if not currency:
+        raise ValueError("price_currency must be EUR, USD or JPY.")
+
+    return db.upsert_holding_override(
+        bucket, symbol, shares, average_cost, price, currency,
+    )
