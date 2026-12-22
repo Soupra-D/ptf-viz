@@ -549,10 +549,12 @@ function renderOverview(s) {
           <div class="hero-label">Total</div>
           <div class="hero-value">${money(totalHoldings)}</div>
         </div>
-        ${bucketKeys.map(key => `<div>
-          <div class="hero-label">${key}</div>
-          <div class="hero-value">${money(buckets[key]?.holdings)}</div>
-        </div>`).join('')}
+        <div class="hero-buckets">
+          ${bucketKeys.map(key => `<div>
+            <div class="hero-label">${key}</div>
+            <div class="hero-value">${money(buckets[key]?.holdings)}</div>
+          </div>`).join('')}
+        </div>
       </div>
       <div class="hero-delta">
         <span class="sub">Holdings at market value · cash shown separately · since ${esc(start)}</span>
