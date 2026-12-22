@@ -1507,14 +1507,11 @@ function renderInstruments(rows) {
   container.innerHTML = `<table class="data">
     <thead><tr>
       <th>CSV symbol</th><th>Instrument</th><th>Yahoo symbol</th><th>Status</th>
-      <th>Currency</th><th class="right">Prices</th><th>Coverage</th>
+      <th>Currency</th>
     </tr></thead>
     <tbody>${rows.map((inst) => {
       const status = inst.status || 'pending';
       const statusClass = status === 'manual' ? 'resolved' : status;
-      const priceText = inst.price_count
-        ? `${inst.price_count} pts · ${dateShort(inst.price_first)} → ${dateShort(inst.price_last)}`
-        : (inst.error ? `<span class="neg">${esc(inst.error)}</span>` : '—');
       return `<tr>
         <td><code>${esc(inst.symbol)}</code><div class="muted">${inst.transactions || 0} tx</div></td>
         <td><strong>${esc(inst.resolved_name || inst.name || '—')}</strong><div class="muted">${esc(inst.asset_class || '')}${inst.resolved_name && inst.name && inst.resolved_name !== inst.name ? ' · CSV: ' + esc(inst.name) : ''}</div></td>
@@ -1524,10 +1521,8 @@ function renderInstruments(rows) {
             <button class="btn ghost small" type="submit">Save</button>
           </form>
         </td>
-        <td><span class="status-dot ${esc(statusClass)}"></span>${esc(statusLabel[status] || status)}</td>
+        <td><span class="status-dot ${esc(statusClass)}"></span>${esc(statusLabel[status] || status)}${inst.error ? `<div class="muted neg">${esc(inst.error)}</div>` : ''}</td>
         <td>${esc(inst.currency || '—')}</td>
-        <td class="right num">${inst.price_count || 0}</td>
-        <td class="muted">${priceText}</td>
       </tr>`;
     }).join('')}</tbody></table>`;
 }
