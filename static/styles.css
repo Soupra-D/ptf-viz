@@ -497,19 +497,27 @@ tr.row-warning td { background: #fffbeb; }
 
 /* Manual transaction ----------------------------------------------------- */
 .manual-tx-form {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
-  max-width: 560px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  align-items: flex-end;
 }
-.manual-tx-form label { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.manual-tx-form label > span { font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.manual-tx-form label { display: flex; flex-direction: column; gap: 4px; flex: 1 1 100px; min-width: 0; }
+.manual-tx-form label:nth-child(1) { flex: 0 1 140px; }
+.manual-tx-form label:nth-child(4) { flex: 2 1 160px; }
+.manual-tx-form label > span { font-size: 11px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
 .manual-tx-form input, .manual-tx-form select {
-  height: 38px; width: 100%; min-width: 0; border: 1px solid var(--line);
-  border-radius: 9px; padding: 0 11px; background: #fff; outline: none; font-size: 13px;
+  height: 34px; width: 100%; min-width: 0; border: 1px solid var(--line);
+  border-radius: 8px; padding: 0 9px; background: #fff; outline: none; font-size: 12.5px;
 }
 .manual-tx-form input:focus, .manual-tx-form select:focus { border-color: #a5b4fc; box-shadow: 0 0 0 3px rgba(99, 102, 241, .12); }
-.manual-tx-form .btn { height: 38px; padding: 0 18px; justify-self: start; white-space: nowrap; }
+.manual-tx-form .btn { height: 34px; padding: 0 14px; flex: 0 0 auto; white-space: nowrap; }
+@media (max-width: 620px) {
+  .manual-tx-form label, .manual-tx-form label:nth-child(1), .manual-tx-form label:nth-child(4) {
+    flex: 1 1 calc(50% - 5px);
+  }
+  .manual-tx-form .btn { flex: 1 1 100%; width: 100%; }
+}
 .demo-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); flex-wrap: wrap; }
 .report-body { min-height: 120px; }
 .placeholder { color: var(--muted); font-size: 13px; padding: 16px 0; }

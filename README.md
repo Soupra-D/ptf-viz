@@ -19,11 +19,11 @@ copy of Chart.js. There are no external Python dependencies to install.
   portfolio-relevant rows and fields, dropping card/bank activity and private
   counterparty, IBAN, payment-reference and MCC metadata.
 - **Manual transaction entry** — add one transaction at a time from the
-  **Import** view using a vertical one-field-per-row form with option lists
-  for type, account and asset class. Enter a ticker and shares/price (or
-  amount), and choose labels such as **Buy**/**Sell**; the backend stores the
-  existing technical values (`BUY`, `SELL`, `DEFAULT`, `PEA`, `STOCK`, `FUND`,
-  `CRYPTO`).
+  **Import** view using a dense inline row that wraps responsively, with
+  option lists for type, account and asset class. Enter a ticker and
+  shares/price (or amount), and choose labels such as **Buy**/**Sell**; the
+  backend stores the existing technical values (`BUY`, `SELL`, `DEFAULT`,
+  `PEA`, `STOCK`, `FUND`, `CRYPTO`).
 - **Live market valuation** — prices come from Yahoo Finance, converted to EUR
   using ECB reference rates (via Frankfurter, with a Yahoo FX fallback). ISINs
   are resolved to Yahoo symbols automatically and flagged when confidence is
