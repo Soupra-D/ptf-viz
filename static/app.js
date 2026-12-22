@@ -661,7 +661,7 @@ function renderAnnualChart(rows, octoberRows) {
   const labels = [...new Set([...rows, ...octoberRows].map(r => r.year))].sort((a, b) => a - b);
   const series = [octoberRows, rows].map(periods => new Map(periods.map(r => [r.year, r])));
   const datasets = series.map((periods, i) => ({
-    label: i === 0 ? 'October–September' : 'January–December',
+    label: i === 0 ? 'Since Start YoY' : 'Calendar YoY',
     color: i === 0 ? COLORS.accent : COLORS.green,
     data: labels.map(year => periods.get(year)?.portfolio ?? null),
   }));
