@@ -471,7 +471,15 @@ tr.row-warning td { background: #fffbeb; }
 .notes li::marker { color: var(--accent); }
 
 /* Import ----------------------------------------------------------------- */
-.import-grid { grid-template-columns: 1.15fr 1fr; }
+.import-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+}
+.import-grid > .card { display: flex; flex-direction: column; min-width: 0; }
+.import-grid #importReportCard .report-body { flex: 1; display: flex; flex-direction: column; }
+.import-grid #importReport > .placeholder {
+  flex: 1; display: grid; place-items: center; text-align: center; padding: 24px 12px;
+}
 .dropzone {
   border: 1.5px dashed #cbd5e1; border-radius: 14px; padding: 28px 18px;
   text-align: center; background: #fbfcff; transition: all .15s; cursor: pointer;
