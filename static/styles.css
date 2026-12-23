@@ -503,6 +503,26 @@ tr.row-warning td { background: #fffbeb; }
 .check { display: flex; align-items: center; gap: 7px; color: var(--ink-2); font-size: 12.5px; cursor: pointer; }
 .check input { accent-color: var(--accent); width: 15px; height: 15px; flex: none; }
 
+/* Advanced holding trade editor ----------------------------------------- */
+.holding-editor > td { background: #f8fafc; padding: 12px 14px; }
+.advanced-trade-editor { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.advanced-trade-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.advanced-trade-head .muted { margin-top: 3px; font-size: 12px; }
+.advanced-trade-table { width: 100%; min-width: 760px; }
+.advanced-trade-table th { white-space: nowrap; font-size: 10.5px; }
+.advanced-trade-table td { padding: 5px 6px; vertical-align: middle; }
+.advanced-trade-table input, .advanced-trade-table select {
+  height: 30px; width: 100%; min-width: 70px; border: 1px solid var(--line);
+  border-radius: 7px; padding: 0 7px; background: #fff; outline: none; font-size: 12px;
+}
+.advanced-trade-table input[type="date"] { min-width: 125px; }
+.advanced-trade-table input[type="number"] { min-width: 78px; text-align: right; }
+.advanced-trade-table input:focus, .advanced-trade-table select:focus {
+  border-color: #a5b4fc; box-shadow: 0 0 0 3px rgba(99, 102, 241, .12);
+}
+.advanced-trade-table tr.advanced-trade-new td { border-top: 1px dashed var(--line); background: #fff; }
+.advanced-trade-table .row-actions { flex-wrap: nowrap; gap: 6px; }
+
 /* Manual transaction ----------------------------------------------------- */
 .manual-tx-form {
   display: flex;

@@ -309,6 +309,8 @@ TX_FIELDS = [
     "external_flow", "import_batch", "imported_at",
 ]
 
+TX_EDIT_FIELDS = [f for f in TX_FIELDS if f not in {"import_batch", "imported_at"}]
+
 
 def insert_transactions(rows: Iterable[dict], batch_id: int | None = None) -> int:
     imported = 0
@@ -381,6 +383,41 @@ def count_transactions() -> int:
         return int(conn.execute("SELECT COUNT(*) AS n FROM transactions").fetchone()["n"])
 
 
+def get_transaction(tx_id: int) -> dict | None:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_transaction_by_dedup_key(dedup_key: str) -> dict | None:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM transactions WHERE dedup_key = ?", (dedup_key,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def update_transaction(tx_id: int, row: dict) -> dict | None:
+    values = [row.get(field) for field in TX_EDIT_FIELDS]
+    sets = ", ".join(f"{field} = ?" for field in TX_EDIT_FIELDS)
+    with _write_lock, db() as conn:
+        cur = conn.execute(
+            f"UPDATE transactions SET {sets} WHERE id = ?", [*values, tx_id]
+        )
+        if not cur.rowcount:
+            return None
+        updated = conn.execute(
+            "SELECT * FROM transactions WHERE id = ?", (tx_id,)
+        ).fetchone()
+    return dict(updated) if updated else None
+
+
+def delete_transaction(tx_id: int) -> bool:
+    with _write_lock, db() as conn:
+        cur = conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+    return bool(cur.rowcount)
+
+
 # ---------------------------------------------------------------------------
 # Instruments
 # ---------------------------------------------------------------------------
@@ -436,6 +473,14 @@ def upsert_holding_override(
         conn.execute("INSERT INTO meta(key,value) VALUES ('data_version', '2') "
                      "ON CONFLICT(key) DO UPDATE SET value = value + 1")
     return {"ok": True, "imported": 1, "filename": "Web entry", "batch_id": batch_id, "override": override}
+
+
+def delete_holding_override(bucket: str, symbol: str) -> None:
+    with _write_lock, db() as conn:
+        conn.execute(
+            "DELETE FROM holding_overrides WHERE bucket = ? AND symbol = ?",
+            (bucket, symbol),
+        )
 
 
 def upsert_instrument(symbol: str, **fields: Any) -> None:

@@ -46,6 +46,7 @@ const state = {
   importPreview: null,
   importFilename: 'upload.csv',
   importHasFile: false,
+  reopenAdvanced: null,
   charts: {},
 };
 
@@ -994,6 +995,145 @@ function holdingsRowHtml(r, detailed = true) {
   </tr>`;
 }
 
+function advancedTradeRowHtml(tx) {
+  const currencies = ['EUR', 'USD', 'JPY'];
+  const currency = currencies.includes(tx.price_currency) ? tx.price_currency : 'EUR';
+  const type = tx.type || 'BUY';
+  const types = ['BUY', 'SELL'];
+  if (!types.includes(type)) types.push(type);
+  const typeLabel = code => code === 'BUY' ? 'Buy' : code === 'SELL' ? 'Sell' : code;
+  return `<tr data-id="${esc(tx.id)}">
+    <td><input aria-label="Date (YYYY-MM-DD)" name="date" type="date" value="${esc(tx.date)}" required></td>
+    <td><select aria-label="Type" name="type">${types.map(code =>
+      `<option value="${esc(code)}" ${code === type ? 'selected' : ''}>${esc(typeLabel(code))}</option>`).join('')}</select></td>
+    <td><input aria-label="Shares" name="shares" type="number" min="0" step="any" value="${esc(tx.shares)}" required></td>
+    <td><input aria-label="Price" name="price" type="number" min="0" step="any" value="${esc(tx.price)}" required></td>
+    <td><select aria-label="Price currency" name="price_currency">${currencies.map(code =>
+      `<option ${code === currency ? 'selected' : ''}>${code}</option>`).join('')}</select></td>
+    <td><input aria-label="Fee" name="fee" type="number" min="0" step="any" value="${esc(Math.abs(Number(tx.fee) || 0))}"></td>
+    <td><input aria-label="Tax" name="tax" type="number" min="0" step="any" value="${esc(Math.abs(Number(tx.tax) || 0))}"></td>
+    <td><input aria-label="Description" name="description" type="text" value="${esc(tx.description || '')}"></td>
+    <td><div class="row-actions"><button class="btn primary small" type="button" data-trade-action="save">Save</button><button class="btn danger small" type="button" data-trade-action="delete">Delete</button></div></td>
+  </tr>`;
+}
+
+function advancedNewTradeRowHtml(holding) {
+  const currencies = ['EUR', 'USD', 'JPY'];
+  const currency = currencies.includes(holding.currency) ? holding.currency : 'EUR';
+  const now = new Date();
+  const today = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  return `<tr class="advanced-trade-new">
+    <td><input aria-label="New date (YYYY-MM-DD)" name="date" type="date" value="${today}" required></td>
+    <td><select aria-label="New type" name="type"><option value="BUY">Buy</option><option value="SELL">Sell</option></select></td>
+    <td><input aria-label="New shares" name="shares" type="number" min="0" step="any" placeholder="10" required></td>
+    <td><input aria-label="New price" name="price" type="number" min="0" step="any" placeholder="100" required></td>
+    <td><select aria-label="New price currency" name="price_currency">${currencies.map(code =>
+      `<option ${code === currency ? 'selected' : ''}>${code}</option>`).join('')}</select></td>
+    <td><input aria-label="New fee" name="fee" type="number" min="0" step="any" placeholder="0"></td>
+    <td><input aria-label="New tax" name="tax" type="number" min="0" step="any" placeholder="0"></td>
+    <td><input aria-label="New description" name="description" type="text" placeholder="Optional"></td>
+    <td><button class="btn primary small" type="button" data-trade-action="add">Add trade</button></td>
+  </tr>`;
+}
+
+function readAdvancedTradeRow(row, holding, includeId) {
+  const value = name => {
+    const field = row.querySelector(`[name="${name}"]`);
+    return field ? field.value.trim() : '';
+  };
+  const payload = {
+    bucket: holding.bucket,
+    symbol: holding.symbol,
+    date: value('date'),
+    type: value('type'),
+    shares: value('shares'),
+    price: value('price'),
+    price_currency: value('price_currency'),
+    fee: value('fee') || '0',
+    tax: value('tax') || '0',
+    description: value('description'),
+  };
+  if (includeId) payload.id = row.dataset.id;
+  return payload;
+}
+
+async function mountAdvancedHoldingEditor(cell, holding) {
+  cell.innerHTML = '<div class="advanced-trade-editor"><div class="placeholder">Loading dated trades…</div></div>';
+  try {
+    const data = await api(`/api/holdings/transactions?bucket=${encodeURIComponent(holding.bucket)}&symbol=${encodeURIComponent(holding.symbol)}`);
+    if (!cell.isConnected) return;
+    const trades = data.transactions || [];
+    const rowsHtml = trades.length
+      ? trades.map(advancedTradeRowHtml).join('')
+      : '<tr><td colspan="9" class="placeholder">No dated buy/sell rows for this asset yet. Add one below.</td></tr>';
+    cell.innerHTML = `<div class="advanced-trade-editor">
+      <div class="advanced-trade-head">
+        <div><strong>Advanced edit · ${esc(holding.name)} (${esc(holding.symbol)}) · ${esc(holding.bucket)}</strong>
+        <div class="muted">Dated buys and sells feed cost basis, performance history and Compare.</div></div>
+        <button type="button" class="btn ghost small" data-trade-action="close">Close</button>
+      </div>
+      <div class="table-wrap"><table class="data advanced-trade-table">
+        <thead><tr>
+          <th>Date (YYYY-MM-DD)</th><th>Type</th><th class="right">Shares</th><th class="right">Price</th>
+          <th>Currency</th><th class="right">Fee</th><th class="right">Tax</th><th>Description</th><th>Actions</th>
+        </tr></thead>
+        <tbody>${rowsHtml}${advancedNewTradeRowHtml(holding)}</tbody>
+      </table></div>
+    </div>`;
+    const root = cell.firstElementChild;
+    const runAction = async (button, action, payload) => {
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        if (action === 'delete') {
+          await api('/api/holdings/transactions/delete', {method: 'POST', body: payload});
+          toast('Trade deleted');
+        } else {
+          const result = await api('/api/holdings/transactions', {method: 'POST', body: payload});
+          toast(result.action === 'updated' ? 'Trade updated' : 'Trade added');
+        }
+        state.summary = null;
+        state.compare = null;
+        state.reopenAdvanced = {bucket: holding.bucket, symbol: holding.symbol};
+        await loadHoldings();
+      } catch (err) {
+        toast(err.message, true);
+        button.disabled = false;
+      }
+    };
+    root.addEventListener('click', async event => {
+      const button = event.target.closest('button[data-trade-action]');
+      if (!button) return;
+      const action = button.dataset.tradeAction;
+      if (action === 'close') {
+        cell.closest('tr')?.remove();
+        return;
+      }
+      const tradeRow = button.closest('tr');
+      if (!tradeRow) return;
+      if (action === 'add') {
+        await runAction(button, 'add', readAdvancedTradeRow(tradeRow, holding, false));
+        return;
+      }
+      if (action === 'save') {
+        await runAction(button, 'save', readAdvancedTradeRow(tradeRow, holding, true));
+        return;
+      }
+      if (action === 'delete') {
+        if (!window.confirm('Delete this trade? Historical performance will be recalculated.')) return;
+        await runAction(button, 'delete', {
+          bucket: holding.bucket, symbol: holding.symbol, id: tradeRow.dataset.id,
+        });
+      }
+    });
+  } catch (err) {
+    if (cell.isConnected) {
+      cell.innerHTML = `<div class="advanced-trade-editor"><div class="muted">Could not load trades: ${esc(err.message)}</div></div>`;
+    }
+    toast(err.message, true);
+  }
+}
+
 async function loadHoldings() {
   const data = await api('/api/holdings');
   state.holdings = data.holdings || [];
@@ -1075,13 +1215,17 @@ function renderHoldingsTable() {
     row.replaceChildren(...columnOrder.map(i => cells[i]));
     const holding = rows[row.sectionRowIndex];
     const action = row.insertCell();
-    action.innerHTML = `<button type="button" class="btn ghost small">Edit</button>${holding.manual ? ' · Web entry' : ''}`;
-    action.firstChild.onclick = () => {
+    action.innerHTML = `<div class="row-actions"><button type="button" class="btn ghost small" data-action="edit">Edit</button><button type="button" class="btn ghost small" data-action="advanced">Advanced edit</button>${holding.manual ? '<span class="muted">· Web entry</span>' : ''}</div>`;
+    const openEditor = kind => {
       container.querySelector('.holding-editor')?.remove();
       const editor = row.parentElement.insertRow(row.sectionRowIndex + 1);
       editor.className = 'holding-editor';
       const cell = editor.insertCell();
       cell.colSpan = row.cells.length;
+      if (kind === 'advanced') {
+        mountAdvancedHoldingEditor(cell, holding);
+        return;
+      }
       const currencies = ['EUR', 'USD', 'JPY'];
       const currency = currencies.includes(holding.currency) ? holding.currency : 'EUR';
       const fields = [['shares', 'Shares', holding.shares], ['average_cost', 'Average cost (EUR)', holding.average_cost],
@@ -1109,6 +1253,15 @@ function renderHoldingsTable() {
         finally { save.disabled = false; }
       };
     };
+    action.querySelector('[data-action="edit"]').onclick = () => openEditor('simple');
+    action.querySelector('[data-action="advanced"]').onclick = () => openEditor('advanced');
+  }
+  if (state.reopenAdvanced) {
+    const target = state.reopenAdvanced;
+    state.reopenAdvanced = null;
+    const index = rows.findIndex(r => r.bucket === target.bucket && r.symbol === target.symbol);
+    const targetRow = index >= 0 ? container.querySelectorAll('tbody tr')[index] : null;
+    targetRow?.querySelector('[data-action="advanced"]')?.click();
   }
   container.querySelector('thead').onclick = event => {
     const button = event.target.closest('[data-sort]');

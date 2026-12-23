@@ -704,3 +704,309 @@ def save_holding_override(payload: dict) -> dict:
     return db.upsert_holding_override(
         bucket, symbol, shares, average_cost, price, currency,
     )
+
+
+def _transaction_bucket(tx: dict) -> str:
+    """Match the analytics bucket split for a stored transaction."""
+    symbol = (tx.get("symbol") or "").upper()
+    asset_class = _upper(tx.get("asset_class"))
+    account_type = _upper(tx.get("account_type") or "DEFAULT")
+    if symbol == "BTC" or asset_class == "CRYPTO":
+        return "BTC"
+    if account_type == "PEA":
+        return "PEA"
+    return "CTO"
+
+
+def _trade_price_currency(tx: dict | None) -> str:
+    if not tx:
+        return "EUR"
+    return _upper(tx.get("original_currency") or tx.get("currency") or "EUR") or "EUR"
+
+
+def _advanced_trade_payload(tx: dict) -> dict:
+    return {
+        "id": tx["id"],
+        "date": tx["date"],
+        "type": tx["type"],
+        "shares": tx["shares"],
+        "price": tx["price"],
+        "price_currency": _trade_price_currency(tx),
+        "amount": tx["amount"],
+        "fee": tx["fee"],
+        "tax": tx["tax"],
+        "description": tx.get("description") or "",
+        "transaction_id": tx.get("transaction_id") or "",
+        "account_type": tx.get("account_type") or "DEFAULT",
+        "asset_class": tx.get("asset_class") or "",
+        "name": tx.get("name") or "",
+        "symbol": tx.get("symbol") or "",
+    }
+
+
+def _advanced_trade_date(payload: dict, existing: dict | None) -> str:
+    raw = _manual_text(payload, "date", "trade_date")
+    if not raw:
+        if existing:
+            return existing["date"]
+        raise ValueError("date is required (YYYY-MM-DD).")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        raise ValueError("date must use YYYY-MM-DD format.")
+    try:
+        date.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError("date must use YYYY-MM-DD format.") from exc
+    return raw
+
+
+def _advanced_trade_fx_rate(
+    currency: str, trade_day: str, existing: dict | None,
+) -> float | None:
+    if currency == "EUR":
+        return None
+    if existing and _trade_price_currency(existing) == currency and existing.get("fx_rate"):
+        return float(existing["fx_rate"])
+    rows = sorted(db.get_fx().get(currency) or [], key=lambda row: row["date"])
+    if not rows:
+        raise ValueError(f"No {currency}/EUR exchange rate available.")
+    chosen = None
+    for row in rows:
+        if row["date"] <= trade_day:
+            chosen = row
+    chosen = chosen or rows[0]
+    rate = float(chosen.get("rate") or 0)
+    if rate <= 0:
+        raise ValueError(f"No {currency}/EUR exchange rate available.")
+    return rate
+
+
+def _optional_manual_number(
+    payload: dict, key: str, label: str, fallback: float,
+) -> float:
+    if key in payload and str(payload.get(key)).strip() != "":
+        value = _manual_number(payload.get(key), label)
+        return float(value) if value is not None else fallback
+    return fallback
+
+
+def list_holding_transactions(bucket_raw: Any, symbol_raw: Any) -> dict:
+    """Return dated trade rows for one holding (bucket + symbol)."""
+    bucket = OVERRIDE_BUCKET_ALIASES.get(_upper(bucket_raw))
+    if not bucket:
+        raise ValueError("bucket must be CTO/DEFAULT, PEA or BTC.")
+    symbol = str(symbol_raw or "").strip().upper()
+    if not symbol:
+        raise ValueError("symbol is required.")
+    rows = [
+        tx for tx in db.all_transactions()
+        if (tx.get("symbol") or "").upper() == symbol
+        and _transaction_bucket(tx) == bucket
+        and (tx.get("type") or "") in TRADE_TYPES
+    ]
+    rows.sort(key=lambda tx: (tx["date"] or "", tx.get("datetime") or "", tx["id"]))
+    return {
+        "bucket": bucket,
+        "symbol": symbol,
+        "transactions": [_advanced_trade_payload(tx) for tx in rows],
+    }
+
+
+def save_holding_transaction(payload: dict) -> dict:
+    """Create or update one dated buy/sell trade for an existing holding."""
+    if not isinstance(payload, dict):
+        raise ValueError("Trade edit body must be an object.")
+    raw_bucket = _manual_text(payload, "bucket", "account_type", "account", "scope")
+    bucket = OVERRIDE_BUCKET_ALIASES.get(_upper(raw_bucket))
+    if not bucket:
+        raise ValueError("bucket must be CTO/DEFAULT, PEA or BTC.")
+    symbol = _manual_text(payload, "symbol", "ticker").upper()
+    if not symbol:
+        raise ValueError("symbol is required.")
+
+    existing: dict | None = None
+    raw_id = payload.get("id", payload.get("tx_id"))
+    if raw_id is not None and not isinstance(raw_id, bool) and str(raw_id).strip() != "":
+        try:
+            tx_id = int(raw_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid transaction id.") from exc
+        existing = db.get_transaction(tx_id)
+        if not existing:
+            raise ValueError("Transaction not found.")
+        if (
+            (existing.get("symbol") or "").upper() != symbol
+            or _transaction_bucket(existing) != bucket
+        ):
+            raise ValueError("Transaction does not belong to this holding.")
+        if (existing.get("type") or "") not in TRADE_TYPES:
+            raise ValueError("Only buy/sell transactions can be edited.")
+
+    raw_type = _manual_text(payload, "type") or ((existing or {}).get("type") or "")
+    tx_type = MANUAL_TYPE_ALIASES.get(_upper(raw_type))
+    if tx_type not in {"BUY", "SELL"}:
+        raise ValueError("Trade type must be BUY or SELL.")
+
+    shares = _optional_manual_number(
+        payload, "shares", "Shares", float((existing or {}).get("shares") or 0.0)
+    )
+    price = _optional_manual_number(
+        payload, "price", "Price", float((existing or {}).get("price") or 0.0)
+    )
+    if shares <= 0:
+        raise ValueError("Shares must be greater than zero for a trade.")
+    if price <= 0:
+        raise ValueError("Price must be greater than zero for a trade.")
+    fee = _optional_manual_number(
+        payload, "fee", "Fee", abs(float((existing or {}).get("fee") or 0.0))
+    )
+    tax = _optional_manual_number(
+        payload, "tax", "Tax", abs(float((existing or {}).get("tax") or 0.0))
+    )
+    date_s = _advanced_trade_date(payload, existing)
+
+    raw_currency = _manual_text(payload, "price_currency", "currency")
+    if raw_currency:
+        currency = OVERRIDE_CURRENCY_ALIASES.get(_upper(raw_currency))
+        if not currency:
+            raise ValueError("price_currency must be EUR, USD or JPY.")
+    else:
+        currency = _trade_price_currency(existing) if existing else "EUR"
+    raw_fx = payload.get("fx_rate")
+    if currency != "EUR" and raw_fx is not None and str(raw_fx).strip() != "":
+        parsed_fx = parse_number(raw_fx)
+        if parsed_fx is None or not math.isfinite(parsed_fx) or parsed_fx <= 0:
+            raise ValueError("fx_rate must be a positive number.")
+        fx_rate: float | None = parsed_fx
+    else:
+        fx_rate = _advanced_trade_fx_rate(currency, date_s, existing)
+
+    inst = db.get_instrument(symbol) or {}
+    asset_class = (existing or {}).get("asset_class") or inst.get("asset_class") or ""
+    if bucket == "BTC":
+        asset_class = "CRYPTO"
+    elif not asset_class:
+        asset_class = "STOCK"
+    name = (existing or {}).get("name") or inst.get("resolved_name") or inst.get("name") or symbol
+    description = _manual_text(payload, "description")
+    if not description:
+        description = (existing or {}).get("description") or (
+            f"Bought {shares:g} × {symbol}" if tx_type == "BUY"
+            else f"Sold {shares:g} × {symbol}"
+        )
+    transaction_id = (existing or {}).get("transaction_id") or f"MANUAL-{uuid.uuid4().hex[:16].upper()}"
+    existing_time = "00:00:00"
+    if existing and existing.get("datetime") and "T" in existing["datetime"]:
+        existing_time = existing["datetime"].split("T", 1)[1] or existing_time
+
+    row = normalise_row({
+        "datetime": f"{date_s}T{existing_time}",
+        "date": date_s,
+        "account_type": "PEA" if bucket == "PEA" else "DEFAULT",
+        "category": "TRADING",
+        "type": tx_type,
+        "asset_class": asset_class,
+        "name": name,
+        "symbol": symbol,
+        "shares": shares,
+        "price": price,
+        "amount": 0,
+        "fee": fee,
+        "tax": tax,
+        "currency": "EUR",
+        "original_amount": shares * price if currency != "EUR" else 0,
+        "original_currency": currency if currency != "EUR" else "",
+        "fx_rate": fx_rate,
+        "description": description,
+        "transaction_id": transaction_id,
+    })
+    if existing:
+        for field in (
+            "counterparty_name", "counterparty_iban", "payment_reference", "mcc_code",
+        ):
+            row[field] = existing.get(field)
+    if symbol:
+        db.ensure_instrument(symbol, name, asset_class)
+
+    action = "updated" if existing else "added"
+    report = {
+        "rows_total": 1,
+        "imported": 1,
+        "action": action,
+        "advanced_edit": {"action": action, "transaction": row},
+    }
+    if existing:
+        saved = db.update_transaction(existing["id"], row)
+        if not saved:
+            raise ValueError("Transaction not found.")
+    else:
+        batch_id = db.create_batch("Advanced edit", report)
+        report["batch_id"] = batch_id
+        imported = db.insert_transactions([row], batch_id)
+        if not imported:
+            raise ValueError("Could not save transaction.")
+        saved = db.get_transaction_by_dedup_key(row["dedup_key"])
+        if not saved:
+            raise ValueError("Could not save transaction.")
+    if existing:
+        batch_id = db.create_batch("Advanced edit", report)
+    db.delete_holding_override(bucket, symbol)
+    db.set_meta("last_import", db.utcnow())
+    db.bump_version()
+    return {
+        "ok": True,
+        "imported": 1,
+        "filename": "Advanced edit",
+        "batch_id": batch_id,
+        "action": action,
+        "transaction": saved,
+    }
+
+
+def delete_holding_transaction(payload: dict) -> dict:
+    """Delete one dated buy/sell trade from a holding."""
+    if not isinstance(payload, dict):
+        raise ValueError("Trade delete body must be an object.")
+    raw_bucket = _manual_text(payload, "bucket", "account_type", "account", "scope")
+    bucket = OVERRIDE_BUCKET_ALIASES.get(_upper(raw_bucket))
+    if not bucket:
+        raise ValueError("bucket must be CTO/DEFAULT, PEA or BTC.")
+    symbol = _manual_text(payload, "symbol", "ticker").upper()
+    if not symbol:
+        raise ValueError("symbol is required.")
+    raw_id = payload.get("id", payload.get("tx_id"))
+    if raw_id is None or isinstance(raw_id, bool) or str(raw_id).strip() == "":
+        raise ValueError("Transaction id is required.")
+    try:
+        tx_id = int(raw_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid transaction id.") from exc
+    existing = db.get_transaction(tx_id)
+    if not existing:
+        raise ValueError("Transaction not found.")
+    if (
+        (existing.get("symbol") or "").upper() != symbol
+        or _transaction_bucket(existing) != bucket
+    ):
+        raise ValueError("Transaction does not belong to this holding.")
+    if (existing.get("type") or "") not in TRADE_TYPES:
+        raise ValueError("Only buy/sell transactions can be deleted.")
+    if not db.delete_transaction(tx_id):
+        raise ValueError("Transaction not found.")
+    report = {
+        "rows_total": 1,
+        "imported": 1,
+        "action": "deleted",
+        "advanced_edit": {"action": "deleted", "transaction": existing},
+    }
+    batch_id = db.create_batch("Advanced edit", report)
+    db.delete_holding_override(bucket, symbol)
+    db.set_meta("last_import", db.utcnow())
+    db.bump_version()
+    return {
+        "ok": True,
+        "deleted": 1,
+        "filename": "Advanced edit",
+        "batch_id": batch_id,
+        "action": "deleted",
+        "transaction": existing,
+    }
