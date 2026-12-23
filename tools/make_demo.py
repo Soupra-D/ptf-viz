@@ -333,8 +333,26 @@ def build() -> list[dict]:
     return rows
 
 
+def transfer_receipts() -> list[dict]:
+    """Broker-style PEA receipts with no price and delayed booking timestamps."""
+    receipts = [
+        ("2026-05-27T00:53:23.385Z", "STOCK", "LVMH Moët Hennessy", "FR0000121014", "6.0000000000"),
+        ("2026-05-27T00:53:23.408Z", "STOCK", "AXA", "FR0000120628", "64.0000000000"),
+        ("2026-05-27T00:58:17.700Z", "STOCK", "Alstom", "FR0010220475", "55.0000000000"),
+        ("2026-06-18T20:46:25.333Z", "MUTUAL_FUND", "Amundi Asset Management - Pea Profile Dynamique C", "FR001400AEJ2", "123.3246200000"),
+    ]
+    return [
+        {"datetime": stamp, "date": "2026-05-26", "account_type": "PEA", "category": "DELIVERY",
+         "type": "FREE_RECEIPT", "asset_class": asset, "name": name, "symbol": symbol,
+         "shares": shares, "description": f"FREE_RECEIPT {symbol}", "transaction_id": f"DEMO-RECEIPT-{symbol}"}
+        for stamp, asset, name, symbol, shares in receipts
+    ]
+
+
 def main() -> None:
     rows = build()
+    rows.extend(transfer_receipts())
+    rows.sort(key=lambda row: row['date'])
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     with OUTPUT.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=COLUMNS, lineterminator="\n")

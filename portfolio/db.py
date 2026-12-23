@@ -21,6 +21,7 @@ DB_PATH = BASE_DIR / "data" / "portfolio.db"
 _path_override: ContextVar[Path | None] = ContextVar("folio_db_path", default=None)
 
 _write_lock = threading.RLock()
+_active_transaction: ContextVar[sqlite3.Connection | None] = ContextVar('active_transaction', default=None)
 
 
 def current_path() -> Path:
@@ -181,6 +182,10 @@ def connect() -> sqlite3.Connection:
 
 @contextmanager
 def db() -> Iterator[sqlite3.Connection]:
+    active = _active_transaction.get()
+    if active is not None:
+        yield active
+        return
     conn = connect()
     try:
         yield conn
@@ -190,6 +195,18 @@ def db() -> Iterator[sqlite3.Connection]:
         raise
     finally:
         conn.close()
+
+
+@contextmanager
+def write_transaction() -> Iterator[None]:
+    """Let ledger helpers share one commit or rollback in this request."""
+    with _write_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        token = _active_transaction.set(conn)
+        try:
+            yield
+        finally:
+            _active_transaction.reset(token)
 
 
 def init() -> None:

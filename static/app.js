@@ -999,9 +999,9 @@ function advancedTradeRowHtml(tx) {
   const currencies = ['EUR', 'USD', 'JPY'];
   const currency = currencies.includes(tx.price_currency) ? tx.price_currency : 'EUR';
   const type = tx.type || 'BUY';
-  const types = ['BUY', 'SELL'];
+  const types = type === 'FREE_RECEIPT' ? [type] : ['BUY', 'SELL'];
   if (!types.includes(type)) types.push(type);
-  const typeLabel = code => code === 'BUY' ? 'Buy' : code === 'SELL' ? 'Sell' : code;
+  const typeLabel = code => ({BUY: 'Buy', SELL: 'Sell', FREE_RECEIPT: 'Incoming share transfer'})[code] || code;
   return `<tr data-id="${esc(tx.id)}">
     <td><input aria-label="Date (YYYY-MM-DD)" name="date" type="date" value="${esc(tx.date)}" required></td>
     <td><select aria-label="Type" name="type">${types.map(code =>
@@ -1013,7 +1013,7 @@ function advancedTradeRowHtml(tx) {
     <td><input aria-label="Fee" name="fee" type="number" min="0" step="any" value="${esc(Math.abs(Number(tx.fee) || 0))}"></td>
     <td><input aria-label="Tax" name="tax" type="number" min="0" step="any" value="${esc(Math.abs(Number(tx.tax) || 0))}"></td>
     <td><input aria-label="Description" name="description" type="text" value="${esc(tx.description || '')}"></td>
-    <td><div class="row-actions"><button class="btn primary small" type="button" data-trade-action="save">Save</button><button class="btn danger small" type="button" data-trade-action="delete">Delete</button></div></td>
+    <td><span class="change-label"></span> <button class="btn ghost small" type="button" data-trade-action="remove">Remove</button></td>
   </tr>`;
 }
 
@@ -1032,7 +1032,7 @@ function advancedNewTradeRowHtml(holding) {
     <td><input aria-label="New fee" name="fee" type="number" min="0" step="any" placeholder="0"></td>
     <td><input aria-label="New tax" name="tax" type="number" min="0" step="any" placeholder="0"></td>
     <td><input aria-label="New description" name="description" type="text" placeholder="Optional"></td>
-    <td><button class="btn primary small" type="button" data-trade-action="add">Add trade</button></td>
+    <td><button class="btn primary small" type="button" data-trade-action="remove">Remove</button> <span class="change-label">Added</span></td>
   </tr>`;
 }
 
@@ -1063,68 +1063,93 @@ async function mountAdvancedHoldingEditor(cell, holding) {
     const data = await api(`/api/holdings/transactions?bucket=${encodeURIComponent(holding.bucket)}&symbol=${encodeURIComponent(holding.symbol)}`);
     if (!cell.isConnected) return;
     const trades = data.transactions || [];
-    const rowsHtml = trades.length
-      ? trades.map(advancedTradeRowHtml).join('')
-      : '<tr><td colspan="9" class="placeholder">No dated buy/sell rows for this asset yet. Add one below.</td></tr>';
     cell.innerHTML = `<div class="advanced-trade-editor">
       <div class="advanced-trade-head">
         <div><strong>Advanced edit · ${esc(holding.name)} (${esc(holding.symbol)}) · ${esc(holding.bucket)}</strong>
-        <div class="muted">Dated buys and sells feed cost basis, performance history and Compare.</div></div>
-        <button type="button" class="btn ghost small" data-trade-action="close">Close</button>
+        <div class="muted">For incoming transfers, enter the effective date, shares and per-share transfer value. Leave price at zero if unknown. Compare uses the updated history.</div></div>
+        <button type="button" class="btn ghost small" data-trade-action="close">Cancel</button>
       </div>
       <div class="table-wrap"><table class="data advanced-trade-table">
         <thead><tr>
           <th>Date (YYYY-MM-DD)</th><th>Type</th><th class="right">Shares</th><th class="right">Price</th>
           <th>Currency</th><th class="right">Fee</th><th class="right">Tax</th><th>Description</th><th>Actions</th>
         </tr></thead>
-        <tbody>${rowsHtml}${advancedNewTradeRowHtml(holding)}</tbody>
+        <tbody>${trades.map(advancedTradeRowHtml).join('')}</tbody>
       </table></div>
+      <div class="row-actions"><button type="button" class="btn ghost small" data-trade-action="add">Add line</button>
+        <button type="button" class="btn primary small" data-trade-action="save" disabled>Save changes</button>
+        <span aria-live="polite" class="muted" data-count></span></div>
     </div>`;
     const root = cell.firstElementChild;
-    const runAction = async (button, action, payload) => {
-      if (button.disabled) return;
-      button.disabled = true;
-      try {
-        if (action === 'delete') {
-          await api('/api/holdings/transactions/delete', {method: 'POST', body: payload});
-          toast('Trade deleted');
-        } else {
-          const result = await api('/api/holdings/transactions', {method: 'POST', body: payload});
-          toast(result.action === 'updated' ? 'Trade updated' : 'Trade added');
-        }
-        state.summary = null;
-        state.compare = null;
-        state.reopenAdvanced = {bucket: holding.bucket, symbol: holding.symbol};
-        await loadHoldings();
-      } catch (err) {
-        toast(err.message, true);
-        button.disabled = false;
+    root.dataset.symbol = holding.symbol;
+    root.dataset.bucket = holding.bucket;
+    const tbody = root.querySelector('tbody');
+    const baseline = new Map(Array.from(tbody.rows, row =>
+      [row.dataset.id, JSON.stringify(readAdvancedTradeRow(row, holding, true))]));
+    const save = root.querySelector('[data-trade-action="save"]');
+    let pending = [];
+    function review() {
+      pending = [];
+      for (const row of tbody.rows) {
+        const id = row.dataset.id;
+        const values = readAdvancedTradeRow(row, holding, Boolean(id));
+        let action = '';
+        if (row.dataset.removed) action = 'delete';
+        else if (!id) action = 'add';
+        else if (JSON.stringify(values) !== baseline.get(id)) action = 'update';
+        row.dataset.change = action;
+        row.querySelector('.change-label').textContent = {add: 'Added', update: 'Modified', delete: 'Removed'}[action] || '';
+        if (action) pending.push(action === 'delete' ? {action, id} : {...values, action});
       }
-    };
+      save.disabled = !pending.length;
+      root.dataset.dirty = pending.length ? 'yes' : '';
+      root.querySelector('[data-count]').textContent = `${pending.length} pending`;
+    }
+    root.addEventListener('input', review);
+    root.addEventListener('change', review);
     root.addEventListener('click', async event => {
-      const button = event.target.closest('button[data-trade-action]');
-      if (!button) return;
-      const action = button.dataset.tradeAction;
-      if (action === 'close') {
-        cell.closest('tr')?.remove();
-        return;
+      const button = event.target.closest('[data-trade-action]');
+      if (!button || root.inert) return;
+      switch (button.dataset.tradeAction) {
+        case 'close':
+          if (!pending.length || window.confirm('Discard pending changes?')) cell.closest('tr').remove();
+          return;
+        case 'add':
+          tbody.insertAdjacentHTML('beforeend', advancedNewTradeRowHtml(holding));
+          tbody.lastElementChild.querySelector('input').focus();
+          break;
+        case 'remove': {
+          const row = button.closest('tr');
+          if (!row.dataset.id) row.remove();
+          else {
+            const removed = !row.dataset.removed;
+            row.dataset.removed = removed ? 'yes' : '';
+            row.querySelectorAll('input, select').forEach(field => { field.disabled = removed; });
+            button.textContent = removed ? 'Undo' : 'Remove';
+          }
+          break;
+        }
+        case 'save':
+          if (!pending.length) return;
+          root.inert = true;
+          try {
+            await api('/api/holdings/transactions/batch', {method: 'POST', body: {
+              bucket: holding.bucket, symbol: holding.symbol, original: trades, changes: pending,
+            }});
+          } catch (err) {
+            toast(err.message, true);
+            root.inert = false;
+            return;
+          }
+          cell.closest('tr').remove();
+          state.summary = null;
+          state.compare = null;
+          state.reopenAdvanced = {bucket: holding.bucket, symbol: holding.symbol};
+          toast('Holding history saved');
+          await loadHoldings().catch(err => toast(err.message, true));
+          return;
       }
-      const tradeRow = button.closest('tr');
-      if (!tradeRow) return;
-      if (action === 'add') {
-        await runAction(button, 'add', readAdvancedTradeRow(tradeRow, holding, false));
-        return;
-      }
-      if (action === 'save') {
-        await runAction(button, 'save', readAdvancedTradeRow(tradeRow, holding, true));
-        return;
-      }
-      if (action === 'delete') {
-        if (!window.confirm('Delete this trade? Historical performance will be recalculated.')) return;
-        await runAction(button, 'delete', {
-          bucket: holding.bucket, symbol: holding.symbol, id: tradeRow.dataset.id,
-        });
-      }
+      review();
     });
   } catch (err) {
     if (cell.isConnected) {
@@ -1184,6 +1209,8 @@ function renderHoldingsTable() {
   renderColumnOrder();
   const container = $('#holdingsTable');
   if (!container) return;
+  const draft = container.querySelector('.advanced-trade-editor[data-dirty="yes"]');
+  const draftRow = draft?.closest('tr.holding-editor');
   const bucket = state.holdingsBucket;
   const query = state.holdingsSearch.trim().toLowerCase();
   const rows = (state.holdings || []).filter((r) => {
@@ -1191,6 +1218,9 @@ function renderHoldingsTable() {
     if (!query) return true;
     return [r.name, r.symbol, r.yahoo_symbol, r.bucket, r.asset_class].some((v) => String(v || '').toLowerCase().includes(query));
   });
+  const draftHolding = draft && state.holdings.find(r => r.symbol === draft.dataset.symbol && r.bucket === draft.dataset.bucket);
+  // Keep the active draft visible during filtering, sorting and background refreshes.
+  if (draftHolding && !rows.includes(draftHolding)) rows.push(draftHolding);
   if (!rows.length) {
     container.innerHTML = '<div class="placeholder">No positions match this filter.</div>';
     return;
@@ -1217,6 +1247,8 @@ function renderHoldingsTable() {
     const action = row.insertCell();
     action.innerHTML = `<div class="row-actions"><button type="button" class="btn ghost small" data-action="edit">Edit</button><button type="button" class="btn ghost small" data-action="advanced">Advanced edit</button>${holding.manual ? '<span class="muted">· Web entry</span>' : ''}</div>`;
     const openEditor = kind => {
+      const draft = container.querySelector('.advanced-trade-editor');
+      if (draft?.inert || (draft?.dataset.dirty && !window.confirm('Discard pending changes?'))) return;
       container.querySelector('.holding-editor')?.remove();
       const editor = row.parentElement.insertRow(row.sectionRowIndex + 1);
       editor.className = 'holding-editor';
@@ -1256,6 +1288,7 @@ function renderHoldingsTable() {
     action.querySelector('[data-action="edit"]').onclick = () => openEditor('simple');
     action.querySelector('[data-action="advanced"]').onclick = () => openEditor('advanced');
   }
+  if (draftHolding) container.querySelectorAll('tbody > tr')[rows.indexOf(draftHolding)].after(draftRow);
   if (state.reopenAdvanced) {
     const target = state.reopenAdvanced;
     state.reopenAdvanced = null;
