@@ -223,14 +223,14 @@ def _symbol_price_info(
 def _price_eur_fallback(txs: list[dict]) -> dict[str, float]:
     """Fallback EUR price per share from trade rows, used until prices exist.
 
-    Only trades (BUY/SELL/IPO_SUBSCRIPTION) are valid price sources: dividends
+    Trades and priced share receipts are valid price sources: dividends
     and splits also carry a symbol and sometimes a tiny per-share price, which
     must never be mistaken for the security's price.
     """
     out: dict[str, float] = {}
     for tx in txs:
         symbol = tx.get("symbol") or ""
-        if not symbol or (tx.get("type") or "") not in TRADE_TYPES:
+        if not symbol or (tx.get("type") not in TRADE_TYPES and tx.get("type") != 'FREE_RECEIPT'):
             continue
         price = float(tx.get("price") or 0)
         fx_rate = tx.get("fx_rate")
@@ -504,6 +504,9 @@ def simulate(
                         if fx_rate:
                             value = value / float(fx_rate)
                     cost[symbol] += value
+                    if tx_type == 'FREE_RECEIPT' and not tx.get('external_flow'):
+                        # Unpriced transferred shares are a contribution, not a trading gain.
+                        external_today += shares * price_at(symbol, day_s) * fx_at(symbol, day_s)
                 if cash_mode == "full":
                     cash += cash_flow
                 elif cash_mode == "holdings":

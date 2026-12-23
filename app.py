@@ -131,6 +131,32 @@ def facets() -> dict:
     return {"accounts": accounts, "types": types}
 
 
+def ensure_trade_fx(body: dict) -> None:
+    raw_currency = str(
+        body.get('price_currency') or body.get('currency') or ''
+    ).strip().upper()
+    if raw_currency and raw_currency != 'EUR':
+        currency = importer.OVERRIDE_CURRENCY_ALIASES.get(raw_currency)
+        if not currency:
+            raise ValueError('Price currency must be EUR, USD or JPY.')
+        if currency != 'EUR' and not db.get_fx().get(currency):
+            trade_day = date.today()
+            try:
+                trade_day = date.fromisoformat(str(body.get('date') or ''))
+            except ValueError:
+                pass
+            start = trade_day - timedelta(days=7)
+            end = min(date.today(), trade_day + timedelta(days=7))
+            if end < start:
+                end = start
+            rates = market.fetch_fx(start, end, {currency})
+            if not rates:
+                raise ValueError(
+                    f'No {currency}/EUR exchange rate available. Try again later.'
+                )
+            db.upsert_fx(rates)
+
+
 class FolioHandler(BaseHTTPRequestHandler):
     server_version = "Folio/1.0"
     protocol_version = "HTTP/1.1"
@@ -700,6 +726,7 @@ class FolioHandler(BaseHTTPRequestHandler):
         if path in (
             "/api/holdings/transactions", "/api/holdings/advanced",
             "/api/holdings/transactions/delete", "/api/holdings/advanced/delete",
+            "/api/holdings/transactions/batch",
         ):
             model = analytics.build_model()
             body_bucket = importer.OVERRIDE_BUCKET_ALIASES.get(
@@ -715,29 +742,40 @@ class FolioHandler(BaseHTTPRequestHandler):
                 result = importer.delete_holding_transaction(body)
                 self._json(result)
                 return
-            raw_currency = str(
-                body.get('price_currency') or body.get('currency') or ''
-            ).strip().upper()
-            if raw_currency and raw_currency != 'EUR':
-                currency = importer.OVERRIDE_CURRENCY_ALIASES.get(raw_currency)
-                if not currency:
-                    raise ValueError('Price currency must be EUR, USD or JPY.')
-                if currency != 'EUR' and not db.get_fx().get(currency):
-                    trade_day = date.today()
-                    try:
-                        trade_day = date.fromisoformat(str(body.get('date') or ''))
-                    except ValueError:
-                        pass
-                    start = trade_day - timedelta(days=7)
-                    end = min(date.today(), trade_day + timedelta(days=7))
-                    if end < start:
-                        end = start
-                    rates = market.fetch_fx(start, end, {currency})
-                    if not rates:
-                        raise ValueError(
-                            f'No {currency}/EUR exchange rate available. Try again later.'
-                        )
-                    db.upsert_fx(rates)
+            if path.endswith('/batch'):
+                changes = body.get('changes')
+                if not isinstance(changes, list) or not changes:
+                    raise ValueError('No changes to save.')
+                for change in changes:
+                    if not isinstance(change, dict) or change.get('action') not in ('add', 'update', 'delete'):
+                        raise ValueError('Invalid holding change.')
+                    if change['action'] != 'delete':
+                        ensure_trade_fx(change)
+                with db.write_transaction():
+                    current = importer.list_holding_transactions(body_bucket, body_symbol)['transactions']
+                    if current != body.get('original'):
+                        raise ValueError('Holding history changed. Reopen Advanced edit before saving.')
+                    batch = db.create_batch('Advanced edit', {'rows_total': len(changes), 'imported': len(changes),
+                                                              'changes': changes})
+                    seen = set()
+                    for change in changes:
+                        action = change['action']
+                        item = {**change, 'symbol': body_symbol, 'bucket': body_bucket}
+                        if action == 'add':
+                            if 'id' in item or 'tx_id' in item:
+                                raise ValueError('New rows cannot have transaction IDs.')
+                        else:
+                            row_id = str(item.get('id', ''))
+                            if row_id in seen or not any(str(row['id']) == row_id for row in current):
+                                raise ValueError('Invalid or repeated transaction ID.')
+                            seen.add(row_id)
+                        if action == 'delete':
+                            importer.delete_holding_transaction(item, batch)
+                        else:
+                            importer.save_holding_transaction(item, batch)
+                self._json({'ok': True, 'batch_id': batch})
+                return
+            ensure_trade_fx(body)
             result = importer.save_holding_transaction(body)
             self._json(result)
             return

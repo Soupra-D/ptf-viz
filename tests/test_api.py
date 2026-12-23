@@ -522,6 +522,54 @@ class ApiTest(TempDbTestCase):
         history = self.call('GET', '/api/imports')[1]['batches']
         self.assertEqual([b['filename'] for b in history], ['Web entry', 'Web entry', 'sample.csv'])
 
+    def test_staged_changes_commit_together(self) -> None:
+        self.import_sample()
+        path = '/api/holdings/transactions'
+        original = self.call('GET', path + '?bucket=CTO&symbol=SYM')[1]['transactions']
+        add = {'action': 'add', 'type': 'BUY', 'date': day(30), 'shares': 3, 'price': 10}
+        body = {'symbol': 'SYM', 'bucket': 'CTO', 'original': original,
+                'changes': [{'action': 'delete', 'id': original[0]['id']}, {**add, 'shares': -1}]}
+        self.assertEqual(self.call('POST', path + '/batch', body)[0], 400)
+        self.assertEqual(self.call('GET', path + '?bucket=CTO&symbol=SYM')[1]['transactions'], original)
+        self.assertEqual(len(db.get_batches()), 1)
+        body['changes'][1] = add
+        status, result, _ = self.call('POST', path + '/batch', body)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.call('GET', '/api/holdings')[1]['holdings'][0]['shares'], 3)
+        self.assertEqual(self.call('POST', path + '/batch', body)[0], 400)
+        self.assertEqual(len(db.get_batches()), 2)
+        self.assertEqual(db.get_batches()[0]['rows_imported'], 2)
+
+    def test_transferred_shares_use_effective_date_and_rebuild_compare(self) -> None:
+        self.import_sample()
+        self.seed_sample_market()
+        for account, bucket in [('PEA', 'PEA'), ('DEFAULT', 'CTO')]:
+            receipt = {'datetime': day(5) + 'T20:46:25.333Z', 'date': day(30),
+                       'account_type': account, 'category': 'DELIVERY', 'type': 'FREE_RECEIPT',
+                       'asset_class': 'MUTUAL_FUND', 'symbol': 'FUND', 'shares': '123.3246200000',
+                       'transaction_id': 'receipt-' + account}
+            self.add_rows([receipt])
+            self.seed_market('FUND', [(day(30), 10), (day(0), 12)])
+            path = '/api/holdings/transactions'
+            row, = self.call('GET', f'{path}?bucket={bucket}&symbol=FUND')[1]['transactions']
+            self.assertEqual((row['date'], row['shares'], row['price']), (day(30), 123.32462, 0))
+            chart, resolved = self._stub_benchmark()
+            with mock.patch.object(market, 'resolve_ticker', return_value=resolved), \
+                 mock.patch.object(market, 'fetch_chart', return_value=chart):
+                compare = '/api/compare?ticker=BENCH&period=ALL'
+                before = self.call('GET', compare)[1]['periods']['ALL']['portfolio']
+                status, result, _ = self.call('POST', path, {**row, 'bucket': bucket, 'shares': 60.5, 'price': 10})
+                self.assertEqual(status, 200, result)
+                saved = result['transaction']
+                self.assertEqual((saved['category'], saved['type'], saved['cash_flow'], saved['external_flow']),
+                                 ('DELIVERY', 'FREE_RECEIPT', 0, 605))
+                self.assertEqual(saved['transaction_id'], receipt['transaction_id'])
+                after = self.call('GET', compare)[1]['periods']['ALL']['portfolio']
+                self.assertNotAlmostEqual(before, after)
+            holding = next(r for r in self.call('GET', '/api/holdings')[1]['holdings']
+                           if r['symbol'] == 'FUND' and r['bucket'] == bucket)
+            self.assertEqual((holding['shares'], holding['cost'], holding['market_value']), (60.5, 605, 726))
+
     def test_advanced_holding_trade_edit_updates_history_and_compare(self) -> None:
         self.import_sample()
         self.seed_sample_market()

@@ -52,6 +52,7 @@ EXTERNAL_OUT_TYPES = {
 }
 IN_KIND_TYPES = {"STOCKPERK", "FREE_RECEIPT", "FREE_DELIVERY"}
 TRADE_TYPES = {"BUY", "SELL", "IPO_SUBSCRIPTION"}
+HOLDING_HISTORY_TYPES = TRADE_TYPES | {"FREE_RECEIPT"}
 CORPORATE_TYPES = {"SPLIT", "MERGER"}
 
 # Row types that contribute to investment performance and cash funding.
@@ -309,6 +310,9 @@ def normalise_row(raw: dict) -> dict:
     transaction_id = str(raw.get("transaction_id") or "").strip()
 
     date, dt = parse_date_value(raw.get("date"), raw.get("datetime"))
+    if tx_type == "FREE_RECEIPT" and raw.get("date"):
+        # A broker can book a delivery days after its effective transfer date.
+        date, _ = parse_date_value(raw["date"])
 
     shares = parse_number(raw.get("shares")) or 0.0
     if tx_type != "MERGER":
@@ -801,7 +805,7 @@ def list_holding_transactions(bucket_raw: Any, symbol_raw: Any) -> dict:
         tx for tx in db.all_transactions()
         if (tx.get("symbol") or "").upper() == symbol
         and _transaction_bucket(tx) == bucket
-        and (tx.get("type") or "") in TRADE_TYPES
+        and (tx.get("type") or "") in HOLDING_HISTORY_TYPES
     ]
     rows.sort(key=lambda tx: (tx["date"] or "", tx.get("datetime") or "", tx["id"]))
     return {
@@ -811,7 +815,7 @@ def list_holding_transactions(bucket_raw: Any, symbol_raw: Any) -> dict:
     }
 
 
-def save_holding_transaction(payload: dict) -> dict:
+def save_holding_transaction(payload: dict, batch_id: int | None = None) -> dict:
     """Create or update one dated buy/sell trade for an existing holding."""
     if not isinstance(payload, dict):
         raise ValueError("Trade edit body must be an object.")
@@ -838,12 +842,17 @@ def save_holding_transaction(payload: dict) -> dict:
             or _transaction_bucket(existing) != bucket
         ):
             raise ValueError("Transaction does not belong to this holding.")
-        if (existing.get("type") or "") not in TRADE_TYPES:
-            raise ValueError("Only buy/sell transactions can be edited.")
+        if existing['type'] not in HOLDING_HISTORY_TYPES:
+            raise ValueError("This transaction cannot be edited from Holdings.")
 
     raw_type = _manual_text(payload, "type") or ((existing or {}).get("type") or "")
     tx_type = MANUAL_TYPE_ALIASES.get(_upper(raw_type))
-    if tx_type not in {"BUY", "SELL"}:
+    receipt = existing is not None and existing['type'] == 'FREE_RECEIPT'
+    if receipt:
+        if _upper(raw_type) != 'FREE_RECEIPT':
+            raise ValueError('A share transfer must remain a FREE_RECEIPT.')
+        tx_type = 'FREE_RECEIPT'
+    elif tx_type not in {"BUY", "SELL"}:
         raise ValueError("Trade type must be BUY or SELL.")
 
     shares = _optional_manual_number(
@@ -854,7 +863,7 @@ def save_holding_transaction(payload: dict) -> dict:
     )
     if shares <= 0:
         raise ValueError("Shares must be greater than zero for a trade.")
-    if price <= 0:
+    if price <= 0 and not receipt:
         raise ValueError("Price must be greater than zero for a trade.")
     fee = _optional_manual_number(
         payload, "fee", "Fee", abs(float((existing or {}).get("fee") or 0.0))
@@ -899,10 +908,10 @@ def save_holding_transaction(payload: dict) -> dict:
         existing_time = existing["datetime"].split("T", 1)[1] or existing_time
 
     row = normalise_row({
-        "datetime": f"{date_s}T{existing_time}",
+        "datetime": existing['datetime'] if receipt else f"{date_s}T{existing_time}",
         "date": date_s,
         "account_type": "PEA" if bucket == "PEA" else "DEFAULT",
-        "category": "TRADING",
+        "category": "DELIVERY" if receipt else "TRADING",
         "type": tx_type,
         "asset_class": asset_class,
         "name": name,
@@ -939,7 +948,8 @@ def save_holding_transaction(payload: dict) -> dict:
         if not saved:
             raise ValueError("Transaction not found.")
     else:
-        batch_id = db.create_batch("Advanced edit", report)
+        if batch_id is None:
+            batch_id = db.create_batch("Advanced edit", report)
         report["batch_id"] = batch_id
         imported = db.insert_transactions([row], batch_id)
         if not imported:
@@ -947,7 +957,7 @@ def save_holding_transaction(payload: dict) -> dict:
         saved = db.get_transaction_by_dedup_key(row["dedup_key"])
         if not saved:
             raise ValueError("Could not save transaction.")
-    if existing:
+    if existing and batch_id is None:
         batch_id = db.create_batch("Advanced edit", report)
     db.delete_holding_override(bucket, symbol)
     db.set_meta("last_import", db.utcnow())
@@ -962,7 +972,7 @@ def save_holding_transaction(payload: dict) -> dict:
     }
 
 
-def delete_holding_transaction(payload: dict) -> dict:
+def delete_holding_transaction(payload: dict, batch_id: int | None = None) -> dict:
     """Delete one dated buy/sell trade from a holding."""
     if not isinstance(payload, dict):
         raise ValueError("Trade delete body must be an object.")
@@ -988,8 +998,8 @@ def delete_holding_transaction(payload: dict) -> dict:
         or _transaction_bucket(existing) != bucket
     ):
         raise ValueError("Transaction does not belong to this holding.")
-    if (existing.get("type") or "") not in TRADE_TYPES:
-        raise ValueError("Only buy/sell transactions can be deleted.")
+    if existing['type'] not in HOLDING_HISTORY_TYPES:
+        raise ValueError("This transaction cannot be deleted from Holdings.")
     if not db.delete_transaction(tx_id):
         raise ValueError("Transaction not found.")
     report = {
@@ -998,7 +1008,8 @@ def delete_holding_transaction(payload: dict) -> dict:
         "action": "deleted",
         "advanced_edit": {"action": "deleted", "transaction": existing},
     }
-    batch_id = db.create_batch("Advanced edit", report)
+    if batch_id is None:
+        batch_id = db.create_batch("Advanced edit", report)
     db.delete_holding_override(bucket, symbol)
     db.set_meta("last_import", db.utcnow())
     db.bump_version()

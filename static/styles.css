@@ -506,6 +506,9 @@ tr.row-warning td { background: #fffbeb; }
 /* Advanced holding trade editor ----------------------------------------- */
 .holding-editor > td { background: #f8fafc; padding: 12px 14px; }
 .advanced-trade-editor { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.advanced-trade-table tr[data-change="add"] td { background: var(--green-soft); }
+.advanced-trade-table tr[data-change="update"] td { background: var(--amber-soft); }
+.advanced-trade-table tr[data-change="delete"] td { background: var(--red-soft); }
 .advanced-trade-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .advanced-trade-head .muted { margin-top: 3px; font-size: 12px; }
 .advanced-trade-table { width: 100%; min-width: 760px; }
