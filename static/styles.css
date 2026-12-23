@@ -1030,3 +1030,71 @@ tr.row-warning td { background: #fffbeb; }
 .friend-scopes .compare-scope { margin-top: 0; }
 #friendCompareSection .card:first-child { margin-bottom: 18px; }
 
+/* Bucket hero summary cards --------------------------------------------- */
+.bucket-hero-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+.bucket-hero {
+  --bucket-hero-from: #3730a3;
+  --bucket-hero-to: #4f46e5;
+  display: grid;
+  grid-template-columns: minmax(190px, .65fr) minmax(0, 1.35fr);
+  gap: 12px;
+  align-items: center;
+  border-radius: 12px;
+  padding: 10px 14px;
+  color: #fff;
+  background:
+    radial-gradient(420px 150px at 100% 0%, rgba(255, 255, 255, .18), transparent 65%),
+    linear-gradient(135deg, var(--bucket-hero-from), var(--bucket-hero-to));
+  box-shadow: var(--shadow);
+  min-width: 0;
+  overflow: hidden;
+}
+.bucket-hero-cto { --bucket-hero-from: #3730a3; --bucket-hero-to: #4f46e5; }
+.bucket-hero-pea { --bucket-hero-from: #065f46; --bucket-hero-to: #0d9488; }
+.bucket-hero-btc { --bucket-hero-from: #92400e; --bucket-hero-to: #d97706; }
+.bucket-hero-main {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas: "title value";
+  align-items: center;
+  column-gap: 12px;
+  min-width: 0;
+}
+.bucket-hero-title { grid-area: title; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bucket-hero-icon {
+  width: 26px; height: 26px; border-radius: 8px; flex: none;
+  display: grid; place-items: center;
+  background: rgba(255, 255, 255, .16);
+  border: 1px solid rgba(255, 255, 255, .18);
+  font-size: 10px; font-weight: 800;
+}
+.bucket-hero-title .hero-label { color: #fff; font-size: 10px; }
+.bucket-hero-value {
+  grid-area: value;
+  font-size: clamp(18px, 1.8vw, 23px); font-weight: 750;
+  letter-spacing: -.03em; line-height: 1.05; overflow-wrap: anywhere;
+}
+.bucket-hero-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.bucket-hero .hero-stat {
+  background: rgba(255, 255, 255, .11);
+  border-color: rgba(255, 255, 255, .15);
+  padding: 6px 8px;
+  min-width: 0;
+}
+.bucket-hero .hero-stat span { color: rgba(255, 255, 255, .75); font-size: 8.5px; letter-spacing: .05em; }
+.bucket-hero .hero-stat strong { font-size: 13px; margin-top: 1px; overflow-wrap: anywhere; }
+.bucket-hero .hero-stat small { color: rgba(255, 255, 255, .62); font-size: 9px; margin-top: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 760px) {
+  .bucket-hero { grid-template-columns: 1fr; gap: 8px; padding: 10px 12px; }
+  .bucket-hero-stats { overflow-x: auto; }
+  .bucket-hero .hero-stat { min-width: 105px; }
+}

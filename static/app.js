@@ -573,39 +573,11 @@ function renderOverview(s) {
     <div class="hero-side">
       <div class="hero-stat"><span>All-time return</span><strong>${pct(all.return)}</strong><small>TWR, net of cash flows</small></div>
       <div class="hero-stat"><span>Annualised return</span><strong>${pct(risk.cagr)}</strong><small>CAGR since inception</small></div>
-      <div class="hero-stat"><spafunction renderOverview(s) {
-  const periods = s.periods || {};
-  const risk = s.risk || {};
-  const all = periods.ALL || {};
-  const buckets = s.buckets || {};
-  const start = s.inception ? dateLong(s.inception) : '';
-  const bucketKeys = ['CTO', 'PEA', 'BTC'];
-  const totalHoldings = bucketKeys.reduce((sum, key) => sum + (Number(buckets[key]?.holdings) || 0), 0);
-  $('#hero').innerHTML = `
-    <div>
-      <div class="hero-totals">
-        <div class="hero-total">
-          <div class="hero-label">Total</div>
-          <div class="hero-value">${money(totalHoldings)}</div>
-        </div>
-        <div class="hero-buckets">
-          ${bucketKeys.map(key => `<div>
-            <div class="hero-label">${key}</div>
-            <div class="hero-value">${money(buckets[key]?.holdings)}</div>
-          </div>`).join('')}
-        </div>
-      </div>
-      <div class="hero-delta">
-        <span class="sub">Holdings at market value · cash shown separately · since ${esc(start)}</span>
-      </div>
-      ${s.mode === 'holdings' ? '<div class="hero-delta"><span class="sub">Holdings-only valuation: cash deposits/withdrawals are not included.</span></div>' : ''}
-    </div>
-    <div class="hero-side">
-      <div class="hero-stat"><span>All-time return</span><strong>${pct(all.return)}</strong><small>TWR, net of cash flows</small></div>
-      <div class="hero-stat"><span>Annualised return</span><strong>${pct(risk.cagr)}</strong><small>CAGR since inception</small></div>
       <div class="hero-stat"><span>Volatility</span><strong>${isNum(risk.volatility) ? pctPlain(risk.volatility) : '—'}</strong><small>Annualised, daily returns</small></div>
       <div class="hero-stat"><span>Max drawdown</span><strong>${isNum(risk.max_drawdown) ? pctPlain(risk.max_drawdown) : '—'}</strong><small>Peak to trough</small></div>
     </div>`;
+
+  renderBucketHeroes(s);
 
   const income = s.income || {};
   const positionsCount = (s.holdings || []).length;
@@ -666,7 +638,69 @@ function renderOverview(s) {
   renderWarnings('overviewWarnings', s.warnings || []);
 }
 
- && isNum(r.portfolio));
+function renderBucketHeroes(s) {
+  const container = $('#bucketHeroes');
+  if (!container) return;
+  const buckets = s.buckets || {};
+  const keys = ['CTO', 'PEA', 'BTC'].filter((key) => {
+    const b = buckets[key];
+    if (!b) return false;
+    if (typeof b.active === 'boolean') return b.active;
+    return ['value', 'holdings', 'cash', 'invested', 'realized', 'income']
+      .some((field) => Math.abs(Number(b[field]) || 0) > 1e-9);
+  });
+  if (!keys.length) {
+    container.hidden = true;
+    container.innerHTML = '';
+    return;
+  }
+  container.hidden = false;
+  container.innerHTML = keys.map((key) => {
+    const b = buckets[key] || {};
+    const periods = b.periods || {};
+    const all = periods.ALL || {};
+    const risk = b.risk || {};
+    return `<section class="bucket-hero bucket-hero-${key.toLowerCase()}">
+      <div class="bucket-hero-main">
+        <div class="bucket-hero-title">
+          <span class="bucket-hero-icon">${key === 'CTO' ? 'C' : key === 'PEA' ? 'P' : '₿'}</span>
+          <div>
+            <span class="hero-label">${key}</span>
+          </div>
+        </div>
+        <div class="bucket-hero-value">${money(b.value)}</div>
+      </div>
+      <div class="hero-side bucket-hero-stats">
+        <div class="hero-stat"><span>All-time return</span><strong>${pct(all.return)}</strong><small>TWR, net of cash flows</small></div>
+        <div class="hero-stat"><span>Annualised return</span><strong>${pct(risk.cagr)}</strong><small>CAGR since inception</small></div>
+        <div class="hero-stat"><span>Volatility</span><strong>${isNum(risk.volatility) ? pctPlain(risk.volatility) : '—'}</strong><small>Annualised, daily returns</small></div>
+        <div class="hero-stat"><span>Max drawdown</span><strong>${isNum(risk.max_drawdown) ? pctPlain(risk.max_drawdown) : '—'}</strong><small>Peak to trough</small></div>
+      </div>
+    </section>`;
+  }).join('');
+}
+
+function renderAllocation(s) {
+  const byBucket = (s.allocation && s.allocation.by_bucket) || {};
+  const keys = ['CTO', 'PEA', 'BTC'].filter((k) => (byBucket[k] || 0) > 0.005);
+  const values = keys.map((k) => byBucket[k]);
+  const colors = keys.map((k) => BUCKET_COLORS[k]);
+  const total = values.reduce((a, b) => a + b, 0);
+  $('#allocLegend').innerHTML = keys.length ? keys.map((k) => {
+    const value = byBucket[k];
+    return `<div class="legend-item"><span class="legend-dot" style="--c:${BUCKET_COLORS[k]}"></span><strong>${k}</strong><span>${money(value, 0)} · ${total ? (value / total * 100).toFixed(1) : '0.0'}%</span></div>`;
+  }).join('') : '<span class="muted">No positions yet</span>';
+  if (!keys.length) {
+    destroyChart('allocChart');
+    return;
+  }
+  doughnutChart('allocChart', keys, values, colors, keys.map((k) => `${k} — ${BUCKET_SUBTITLE[k]}`));
+}
+
+function renderAnnualChart(rows, octoberRows) {
+  const years = $('#meanYears');
+  const windows = [[rows, '#mean'], [octoberRows, '#octMean']].map(([periods, prefix]) => {
+    const complete = periods.filter(r => !r.partial && isNum(r.portfolio));
     function showWindow(suffix, n) {
       const sample = Number.isSafeInteger(n) && n > 0 ? complete.slice(-n) : [];
       const count = sample.length;

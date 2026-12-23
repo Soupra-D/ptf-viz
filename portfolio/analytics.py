@@ -1114,6 +1114,24 @@ def summary() -> dict:
         "PEA": _bucket_summary(model["pea"], model["market_dates"], inception, end, risk_free),
         "BTC": _bucket_summary(model["btc"], model["market_dates"], inception, end, risk_free),
     }
+    txs = ctx["txs"]
+    bucket_activity = {
+        "CTO": any(
+            (tx.get("account_type") or "") != "PEA"
+            and (tx.get("symbol") or "").upper() != "BTC"
+            and (tx.get("asset_class") or "") != "CRYPTO"
+            for tx in txs
+        ),
+        "PEA": any((tx.get("account_type") or "") == "PEA" for tx in txs),
+        "BTC": any(
+            (tx.get("symbol") or "").upper() == "BTC"
+            or (tx.get("asset_class") or "") == "CRYPTO"
+            for tx in txs
+        ),
+    }
+    for key, active in bucket_activity.items():
+        buckets[key]["active"] = active
+
     dividends = sum(float(tx.get("cash_flow") or 0) for tx in ctx["txs"] if tx.get("type") == "DIVIDEND")
     for key, series in (("CTO", model["cto_sim"]), ("PEA", model["pea"]), ("BTC", model["btc"])):
         buckets[key]["realized"] = series["realized"]
