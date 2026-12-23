@@ -43,6 +43,12 @@ copy of Chart.js. There are no external Python dependencies to install.
   over the selected window (or from the portfolio's first data point when the
   requested period is longer), with relative return, correlation, beta,
   tracking error, information ratio and annual returns side by side.
+- **Friends & friend comparison** — open **Friends** to see other users,
+  send or accept friend requests, and remove friends. Accepted friends can
+  compare their portfolios side by side, choosing CTO, PEA, BTC or any
+  combination independently for each person, over 1M, 6M, YTD, 1Y, 5Y or
+  all-time windows. The comparison shows indexed growth, returns by period,
+  risk and relative metrics, and annual returns.
 - **Quality screen & DCF** — enter a ticker on the **Quality & DCF** page to
   pull annual fundamentals from a selectable free data source and score six
   Graham-style quality indicators: revenue CAGR, FCF CAGR, average ROIC,

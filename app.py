@@ -95,6 +95,21 @@ def parse_user_id(body: dict) -> int:
         raise ValueError("Invalid user_id.") from None
 
 
+def parse_other_user_id(body: dict) -> int:
+    for key in ("user_id", "friend_id", "target_id", "requester_id", "id"):
+        if body.get(key) is not None:
+            raw = body.get(key)
+            break
+    else:
+        raise ValueError("Missing user_id.")
+    if isinstance(raw, bool):
+        raise ValueError("Invalid user_id.")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("Invalid user_id.") from None
+
+
 def sanitize(value: Any) -> Any:
     """Make a structure JSON-safe: replace NaN/Inf and dates."""
     if isinstance(value, float):
@@ -356,6 +371,49 @@ class FolioHandler(BaseHTTPRequestHandler):
         if path == "/api/users":
             self._require_admin()
             self._json({"users": auth.list_users()})
+            return
+
+        if path == "/api/friends":
+            self._json(auth.friends_summary(self._current_user["id"]))
+            return
+
+        if path == "/api/friends/compare":
+            raw_friend = query.get("friend_id", query.get("user_id", query.get("id")))
+            if raw_friend in (None, ""):
+                raise ValueError("Missing friend_id.")
+            try:
+                friend_id = int(raw_friend)
+            except (TypeError, ValueError):
+                raise ValueError("Invalid friend_id.") from None
+            if friend_id == int(self._current_user["id"]):
+                raise ValueError("You cannot compare with yourself.")
+            friend = auth.get_user(friend_id)
+            if not friend or friend.get("disabled"):
+                raise ValueError("Unknown user.")
+            if not auth.are_friends(int(self._current_user["id"]), friend_id):
+                raise PermissionError("You can only compare portfolios with accepted friends.")
+            expires_at = auth.compare_access_expiry(
+                int(self._current_user["id"]), friend_id
+            )
+            if not expires_at:
+                raise PermissionError(
+                    "Comparison access is not active. Request a comparison and wait for it to be accepted."
+                )
+            period = (query.get("period") or "1Y").upper()
+            if period not in analytics.PERIODS:
+                raise ValueError(f"Unknown period {period!r}")
+            scope = (query.get("scope") or "all").strip()
+            friend_scope = (query.get("friend_scope") or "").strip() or None
+            own_model = analytics.build_model()
+            auth.ensure_portfolio_db(friend_id)
+            with auth.user_context(friend_id):
+                friend_model = analytics.build_model()
+            result = analytics.compare_friend_models(
+                own_model, friend_model, period, scope, friend_scope
+            )
+            result["friend"] = {"id": friend["id"], "name": friend["name"]}
+            result["expires_at"] = expires_at
+            self._json(result)
             return
 
         if path == "/api/state":
@@ -681,6 +739,65 @@ class FolioHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/users/"):
             self._require_admin()
             self._api_users_post(path, body)
+            return
+
+        if path.startswith("/api/friends/"):
+            uid = int(self._current_user["id"])
+            if path == "/api/friends/compare/request":
+                self._json(auth.request_compare(uid, parse_other_user_id(body)))
+                return
+            if path == "/api/friends/compare/accept":
+                if body.get("request_id") is not None and all(
+                    body.get(key) is None
+                    for key in ("user_id", "friend_id", "target_id", "requester_id", "id")
+                ):
+                    raw = body.get("request_id")
+                    if isinstance(raw, bool):
+                        raise ValueError("Invalid request_id.")
+                    try:
+                        request_id = int(raw)
+                    except (TypeError, ValueError):
+                        raise ValueError("Invalid request_id.") from None
+                    self._json(auth.accept_compare_request(uid, request_id))
+                else:
+                    self._json(auth.accept_compare(uid, parse_other_user_id(body)))
+                return
+            if path in ("/api/friends/compare/decline", "/api/friends/compare/reject"):
+                self._json(auth.decline_compare(uid, parse_other_user_id(body)))
+                return
+            if path == "/api/friends/compare/cancel":
+                self._json(auth.cancel_compare(uid, parse_other_user_id(body)))
+                return
+            if path in ("/api/friends/request", "/api/friends/add"):
+                target_id = parse_other_user_id(body)
+                self._json(auth.request_friend(uid, target_id))
+                return
+            if path == "/api/friends/accept":
+                if body.get("request_id") is not None and all(
+                    body.get(key) is None
+                    for key in ("user_id", "friend_id", "target_id", "requester_id", "id")
+                ):
+                    raw = body.get("request_id")
+                    if isinstance(raw, bool):
+                        raise ValueError("Invalid request_id.")
+                    try:
+                        request_id = int(raw)
+                    except (TypeError, ValueError):
+                        raise ValueError("Invalid request_id.") from None
+                    self._json(auth.accept_friend_request(uid, request_id))
+                else:
+                    self._json(auth.accept_friend(uid, parse_other_user_id(body)))
+                return
+            if path in ("/api/friends/decline", "/api/friends/reject"):
+                self._json(auth.decline_friend(uid, parse_other_user_id(body)))
+                return
+            if path in (
+                "/api/friends/remove", "/api/friends/cancel",
+                "/api/friends/unfriend", "/api/friends/delete",
+            ):
+                self._json(auth.remove_friend(uid, parse_other_user_id(body)))
+                return
+            self._error("Not found", 404)
             return
 
         if path == "/api/import/preview":

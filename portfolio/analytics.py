@@ -1114,6 +1114,23 @@ def summary() -> dict:
         "PEA": _bucket_summary(model["pea"], model["market_dates"], inception, end, risk_free),
         "BTC": _bucket_summary(model["btc"], model["market_dates"], inception, end, risk_free),
     }
+    txs = ctx["txs"]
+    bucket_activity = {
+        "CTO": any(
+            (tx.get("account_type") or "") != "PEA"
+            and (tx.get("symbol") or "").upper() != "BTC"
+            and (tx.get("asset_class") or "") != "CRYPTO"
+            for tx in txs
+        ),
+        "PEA": any((tx.get("account_type") or "") == "PEA" for tx in txs),
+        "BTC": any(
+            (tx.get("symbol") or "").upper() == "BTC"
+            or (tx.get("asset_class") or "") == "CRYPTO"
+            for tx in txs
+        ),
+    }
+    for key, active in bucket_activity.items():
+        buckets[key]["active"] = active
 
     dividends = sum(float(tx.get("cash_flow") or 0) for tx in ctx["txs"] if tx.get("type") == "DIVIDEND")
     for key, series in (("CTO", model["cto_sim"]), ("PEA", model["pea"]), ("BTC", model["btc"])):
@@ -1618,4 +1635,194 @@ def compare(ticker: str, period: str = "1Y", scope: str = "all") -> dict:
             model, bench, compare_end, series=selected, inception=shared_start
         ),
         "warnings": _warnings(model, holdings_table(model)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Friend portfolio comparison
+# ---------------------------------------------------------------------------
+
+
+def _friend_selection(model: dict, scopes: list[str]) -> tuple[dict, date]:
+    series = _compare_series(model, scopes)
+    starts = {key: _series_inception(model[key]) for key in scopes}
+    active = [day for day in starts.values() if day is not None]
+    if not active:
+        label = _compare_scope_label(scopes)
+        raise ValueError(f"No {label} history.")
+    return series, min(active)
+
+
+def compare_friend_models(
+    own_model: dict,
+    friend_model: dict,
+    period: str = "1Y",
+    scope: str = "all",
+    friend_scope: str | None = None,
+) -> dict[str, Any]:
+    """Compare two users' portfolios (or bucket combinations) by TWR.
+
+    Both users are bound to their own portfolio models by the caller.  The
+    comparison window starts at the latest inception of the two selections so
+    neither side is given an artificial head start.
+    """
+    period = (period or "1Y").upper()
+    if period not in PERIODS:
+        raise ValueError(f"Unknown period {period!r}")
+    own_scopes = _normalize_compare_scope(scope)
+    friend_scopes = _normalize_compare_scope(
+        friend_scope if friend_scope not in (None, "") else scope
+    )
+    if own_model.get("empty"):
+        return {"empty": True, "error": "Your portfolio has no transactions yet."}
+    if friend_model.get("empty"):
+        return {"empty": True, "error": "This friend has no transactions yet."}
+    try:
+        own_series, own_start = _friend_selection(own_model, own_scopes)
+        friend_series, friend_start = _friend_selection(friend_model, friend_scopes)
+    except ValueError as exc:
+        return {"empty": True, "error": str(exc)}
+
+    shared_start = max(own_start, friend_start)
+    end = min(own_model["end"], friend_model["end"])
+    end_s = end.isoformat()
+    if shared_start > end:
+        raise ValueError("The selected portfolios have no overlapping history.")
+
+    own_label = _compare_scope_label(own_scopes)
+    friend_label = _compare_scope_label(friend_scopes)
+    own_rf = float(own_model["ctx"]["settings"].get("risk_free") or 0)
+    friend_rf = float(friend_model["ctx"]["settings"].get("risk_free") or 0)
+
+    period_rows: dict[str, dict[str, Any]] = {}
+    for key in PERIODS:
+        requested = period_start(key, end, shared_start)
+        start = max(requested, shared_start)
+        own_return, _, _ = _return_between(own_series, start, end)
+        friend_return, _, _ = _return_between(friend_series, start, end)
+        period_rows[key] = {
+            "own": own_return,
+            "friend": friend_return,
+            "diff": own_return - friend_return if None not in (own_return, friend_return) else None,
+            "partial": requested < shared_start,
+            "start": start.isoformat(),
+            "end": end_s,
+        }
+
+    selected_start = _parse_iso(period_rows[period]["start"])
+    partial = period_rows[period]["partial"]
+
+    # Build indexed series over the selected window, aligned on the first
+    # user's daily dates.  The second series is sampled at the closest
+    # observation on or before each date.
+    dates = own_series["dates"]
+    first = max(bisect.bisect_right(dates, selected_start.isoformat()) - 1, 0)
+    last = bisect.bisect_right(dates, end_s) - 1
+    if last < first:
+        raise ValueError("The selected portfolios have no overlapping history.")
+    subset_dates = dates[first:last + 1]
+    own_base = own_series["twr"][first]
+    friend_base = _at(friend_series["dates"], friend_series["twr"], subset_dates[0])
+    if not own_base or not friend_base:
+        raise ValueError("Not enough history to compare portfolios.")
+    own_values = [100.0 * own_series["twr"][i] / own_base for i in range(first, last + 1)]
+    friend_values = []
+    for day in subset_dates:
+        value = _at(friend_series["dates"], friend_series["twr"], day)
+        friend_values.append(100.0 * value / friend_base if value else None)
+    series_own = _downsample(subset_dates, own_values)
+    series_friend = _downsample(subset_dates, friend_values)
+
+    # Daily return correlation / beta / tracking error.
+    own_returns: list[float] = []
+    friend_returns: list[float] = []
+    for i in range(1, len(subset_dates)):
+        d0, d1 = subset_dates[i - 1], subset_dates[i]
+        o0 = _at(own_series["dates"], own_series["twr"], d0)
+        o1 = _at(own_series["dates"], own_series["twr"], d1)
+        f0 = _at(friend_series["dates"], friend_series["twr"], d0)
+        f1 = _at(friend_series["dates"], friend_series["twr"], d1)
+        if o0 and o1 and f0 and f1:
+            own_returns.append(o1 / o0 - 1.0)
+            friend_returns.append(f1 / f0 - 1.0)
+
+    correlation = None
+    beta = None
+    tracking_error = None
+    information_ratio = None
+    if len(own_returns) > 2 and len(friend_returns) == len(own_returns):
+        try:
+            friend_variance = statistics.variance(friend_returns)
+            own_variance = statistics.variance(own_returns)
+            if friend_variance > 0 and own_variance > 0:
+                correlation = statistics.correlation(own_returns, friend_returns)
+            if friend_variance:
+                mean_o = statistics.mean(own_returns)
+                mean_f = statistics.mean(friend_returns)
+                covariance = sum(
+                    (o - mean_o) * (f - mean_f)
+                    for o, f in zip(own_returns, friend_returns)
+                ) / (len(own_returns) - 1)
+                beta = covariance / friend_variance
+            diffs = [o - f for o, f in zip(own_returns, friend_returns)]
+            tracking_error = statistics.stdev(diffs) * math.sqrt(252) if len(diffs) > 2 else None
+        except statistics.StatisticsError:
+            pass
+
+    own_window_dates = [d for d in own_model["market_dates"]
+                        if selected_start.isoformat() <= d <= end_s]
+    friend_window_dates = [d for d in friend_model["market_dates"]
+                           if selected_start.isoformat() <= d <= end_s]
+    own_window = _window_risk(own_series, own_window_dates, selected_start, end, own_rf)
+    friend_window = _window_risk(friend_series, friend_window_dates, selected_start, end, friend_rf)
+    if tracking_error and own_window.get("cagr") is not None and friend_window.get("cagr") is not None:
+        information_ratio = (own_window["cagr"] - friend_window["cagr"]) / tracking_error
+
+    annual: list[dict[str, Any]] = []
+    for year in range(shared_start.year, end.year + 1):
+        year_start = date(year, 1, 1)
+        year_end = min(date(year, 12, 31), end)
+        effective_start = max(shared_start, year_start)
+        if effective_start > year_end:
+            continue
+        base = max(shared_start, year_start - timedelta(days=1))
+        own_return, _, _ = _return_between(own_series, base, year_end)
+        friend_return, _, _ = _return_between(friend_series, base, year_end)
+        annual.append({
+            "year": year,
+            "own": own_return,
+            "friend": friend_return,
+            "start": effective_start.isoformat(),
+            "end": year_end.isoformat(),
+            "partial": effective_start != year_start or year_end != date(year, 12, 31),
+        })
+
+    return {
+        "empty": False,
+        "period": period,
+        "scope": _compare_scope_id(own_scopes),
+        "scopes": own_scopes,
+        "scope_label": own_label,
+        "friend_scope": _compare_scope_id(friend_scopes),
+        "friend_scopes": friend_scopes,
+        "friend_scope_label": friend_label,
+        "start": subset_dates[0],
+        "end": end_s,
+        "partial": partial,
+        "series": {
+            "dates": [point["date"] for point in series_own],
+            "own": [point["value"] for point in series_own],
+            "friend": [point["value"] for point in series_friend],
+        },
+        "periods": period_rows,
+        "stats": {
+            "own": own_window,
+            "friend": friend_window,
+            "correlation": correlation,
+            "beta": beta,
+            "tracking_error": tracking_error,
+            "information_ratio": information_ratio,
+        },
+        "annual_returns": annual,
+        "warnings": _warnings(own_model, holdings_table(own_model)),
     }

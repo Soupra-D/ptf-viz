@@ -26,6 +26,7 @@ MIN_PASSWORD = 12
 MAX_PASSWORD = 256
 MAX_FAILURES = 3
 DEFAULT_SESSION_TTL = 7 * 24 * 3600
+COMPARE_ACCESS_TTL = 15 * 60
 PLACEHOLDER_ADMIN_PASSWORDS = {
     "change-me-before-deploying",
     "replace-with-a-strong-password",
@@ -85,6 +86,36 @@ def init() -> None:
                 );
                 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user);
                 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires);
+                CREATE TABLE IF NOT EXISTS friendships(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    requester_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    addressee_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending', 'accepted')),
+                    created_at TEXT NOT NULL DEFAULT '',
+                    accepted_at TEXT,
+                    UNIQUE(requester_id, addressee_id),
+                    CHECK(requester_id != addressee_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_friendships_requester
+                    ON friendships(requester_id);
+                CREATE INDEX IF NOT EXISTS idx_friendships_addressee
+                    ON friendships(addressee_id);
+                CREATE TABLE IF NOT EXISTS friend_compare_requests(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    pair_key TEXT NOT NULL UNIQUE,
+                    requester_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    friend_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending', 'accepted')),
+                    created_at TEXT NOT NULL DEFAULT '',
+                    accepted_at TEXT,
+                    expires_at INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_compare_requester
+                    ON friend_compare_requests(requester_id);
+                CREATE INDEX IF NOT EXISTS idx_compare_friend
+                    ON friend_compare_requests(friend_id);
             ''')
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
             migrations = {
@@ -472,3 +503,419 @@ def remove_portfolio_data(user_id: int) -> None:
             except FileNotFoundError:
                 pass
         _initialized_dbs.discard(path)
+
+
+# ---------------------------------------------------------------------------
+# Friendships
+# ---------------------------------------------------------------------------
+
+
+def _friendship_between(conn: sqlite3.Connection, a: int, b: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM friendships "
+        "WHERE (requester_id = ? AND addressee_id = ?) "
+        "   OR (requester_id = ? AND addressee_id = ?)",
+        (a, b, b, a),
+    ).fetchone()
+
+
+def _pair_key(a: int, b: int) -> str:
+    low, high = sorted((int(a), int(b)))
+    return f"{low}:{high}"
+
+
+def _compare_row(conn: sqlite3.Connection, a: int, b: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM friend_compare_requests WHERE pair_key = ?",
+        (_pair_key(a, b),),
+    ).fetchone()
+
+
+def _compare_state(row: sqlite3.Row | None, viewer_id: int, now: int) -> dict[str, Any]:
+    if not row:
+        return {"compare_status": "none"}
+    if row["status"] == "accepted":
+        expires_at = int(row["expires_at"] or 0)
+        if expires_at > now:
+            return {
+                "compare_status": "active",
+                "compare_request_id": int(row["id"]),
+                "compare_expires_at": expires_at,
+            }
+        return {
+            "compare_status": "expired",
+            "compare_request_id": int(row["id"]),
+            "compare_expires_at": expires_at,
+        }
+    if int(row["requester_id"]) == int(viewer_id):
+        return {
+            "compare_status": "pending_outgoing",
+            "compare_request_id": int(row["id"]),
+        }
+    return {
+        "compare_status": "pending_incoming",
+        "compare_request_id": int(row["id"]),
+    }
+
+
+def _friend_summary(conn: sqlite3.Connection, user_id: int) -> dict[str, Any]:
+    uid = int(user_id)
+    now = int(time.time())
+    rows = conn.execute(
+        "SELECT f.id AS friendship_id, f.requester_id, f.addressee_id, f.status, "
+        "       f.created_at, f.accepted_at, "
+        "       u.id, u.name, u.disabled "
+        "FROM friendships f "
+        "JOIN users u ON u.id = CASE WHEN f.requester_id = ? THEN f.addressee_id ELSE f.requester_id END "
+        "WHERE f.requester_id = ? OR f.addressee_id = ? "
+        "ORDER BY u.name COLLATE NOCASE, u.id",
+        (uid, uid, uid),
+    ).fetchall()
+    compare_rows = conn.execute(
+        "SELECT c.*, "
+        "       ru.name AS requester_name, fu.name AS friend_name "
+        "FROM friend_compare_requests c "
+        "JOIN users ru ON ru.id = c.requester_id "
+        "JOIN users fu ON fu.id = c.friend_id "
+        "WHERE c.requester_id = ? OR c.friend_id = ? "
+        "ORDER BY c.created_at, c.id",
+        (uid, uid),
+    ).fetchall()
+    compare_incoming: list[dict[str, Any]] = []
+    compare_outgoing: list[dict[str, Any]] = []
+    for crow in compare_rows:
+        if crow["status"] != "pending":
+            continue
+        if int(crow["friend_id"]) == uid:
+            compare_incoming.append({
+                "request_id": int(crow["id"]),
+                "user_id": int(crow["requester_id"]),
+                "name": crow["requester_name"],
+                "created_at": crow["created_at"] or "",
+            })
+        else:
+            compare_outgoing.append({
+                "request_id": int(crow["id"]),
+                "user_id": int(crow["friend_id"]),
+                "name": crow["friend_name"],
+                "created_at": crow["created_at"] or "",
+            })
+    friends: list[dict[str, Any]] = []
+    incoming: list[dict[str, Any]] = []
+    outgoing: list[dict[str, Any]] = []
+    relationship: dict[int, str] = {}
+    friend_compare: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        if row["disabled"]:
+            continue
+        other_id = int(row["id"])
+        other = {
+            "id": other_id,
+            "name": row["name"],
+            "created_at": row["created_at"] or "",
+        }
+        if row["status"] == "accepted":
+            other["since"] = row["accepted_at"] or row["created_at"] or ""
+            state = _compare_state(_compare_row(conn, uid, other_id), uid, now)
+            other.update(state)
+            friend_compare[other_id] = state
+            friends.append(other)
+            relationship[other_id] = "friends"
+        elif int(row["requester_id"]) == uid:
+            outgoing.append(other)
+            relationship[other_id] = "pending_outgoing"
+        else:
+            incoming.append(other)
+            relationship[other_id] = "pending_incoming"
+    users = []
+    for row in conn.execute(
+        "SELECT id, name, created_at FROM users "
+        "WHERE disabled = 0 AND id != ? ORDER BY name COLLATE NOCASE, id",
+        (uid,),
+    ):
+        other_id = int(row["id"])
+        entry = {
+            "id": other_id,
+            "name": row["name"],
+            "created_at": row["created_at"] or "",
+            "relationship": relationship.get(other_id, "none"),
+        }
+        if other_id in friend_compare:
+            entry.update(friend_compare[other_id])
+        users.append(entry)
+    return {
+        "user_id": uid,
+        "friends": friends,
+        "incoming": incoming,
+        "outgoing": outgoing,
+        "compare_incoming": compare_incoming,
+        "compare_outgoing": compare_outgoing,
+        "users": users,
+    }
+
+
+def friends_summary(user_id: int) -> dict[str, Any]:
+    init()
+    with store() as conn:
+        return _friend_summary(conn, int(user_id))
+
+
+def compare_access_expiry(user_a: int, user_b: int) -> int | None:
+    """Return the active compare-access expiry epoch for this pair, if any."""
+    init()
+    with store() as conn:
+        row = _compare_row(conn, int(user_a), int(user_b))
+    if row and row["status"] == "accepted":
+        expires_at = int(row["expires_at"] or 0)
+        if expires_at > int(time.time()):
+            return expires_at
+    return None
+
+
+def request_compare(user_id: int, friend_id: int) -> dict[str, Any]:
+    init()
+    uid, fid = int(user_id), int(friend_id)
+    if uid == fid:
+        raise ValueError("You cannot compare with yourself.")
+    with store() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _active_user(conn, uid)
+        _active_user(conn, fid)
+        friendship = _friendship_between(conn, uid, fid)
+        if not friendship or friendship["status"] != "accepted":
+            raise PermissionError("You can only request a comparison with accepted friends.")
+        now = int(time.time())
+        row = _compare_row(conn, uid, fid)
+        if row:
+            if row["status"] == "pending":
+                if int(row["requester_id"]) == fid and int(row["friend_id"]) == uid:
+                    expires_at = now + COMPARE_ACCESS_TTL
+                    conn.execute(
+                        "UPDATE friend_compare_requests SET status = 'accepted', "
+                        "accepted_at = ?, expires_at = ?, requester_id = ?, friend_id = ? "
+                        "WHERE id = ?",
+                        (db.utcnow(), expires_at, fid, uid, row["id"]),
+                    )
+                    return {
+                        "ok": True, "status": "accepted",
+                        "expires_at": expires_at,
+                        **_friend_summary(conn, uid),
+                    }
+                raise ValueError("Comparison request already sent.")
+            if int(row["expires_at"] or 0) > now:
+                raise ValueError("Comparison access is already active.")
+            conn.execute("DELETE FROM friend_compare_requests WHERE id = ?", (row["id"],))
+        cur = conn.execute(
+            "INSERT INTO friend_compare_requests"
+            "(pair_key, requester_id, friend_id, status, created_at) "
+            "VALUES (?, ?, ?, 'pending', ?)",
+            (_pair_key(uid, fid), uid, fid, db.utcnow()),
+        )
+        return {
+            "ok": True,
+            "status": "pending",
+            "request_id": int(cur.lastrowid),
+            **_friend_summary(conn, uid),
+        }
+
+
+def accept_compare(user_id: int, requester_id: int) -> dict[str, Any]:
+    init()
+    uid, rid = int(user_id), int(requester_id)
+    with store() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM friend_compare_requests "
+            "WHERE requester_id = ? AND friend_id = ? AND status = 'pending'",
+            (rid, uid),
+        ).fetchone()
+        if not row:
+            raise ValueError("No pending comparison request from this user.")
+        if not _friendship_between(conn, uid, rid):
+            raise PermissionError("You can only compare with accepted friends.")
+        expires_at = int(time.time()) + COMPARE_ACCESS_TTL
+        conn.execute(
+            "UPDATE friend_compare_requests SET status = 'accepted', "
+            "accepted_at = ?, expires_at = ? WHERE id = ?",
+            (db.utcnow(), expires_at, row["id"]),
+        )
+        return {
+            "ok": True,
+            "status": "accepted",
+            "request_id": int(row["id"]),
+            "expires_at": expires_at,
+            **_friend_summary(conn, uid),
+        }
+
+
+def accept_compare_request(user_id: int, request_id: int) -> dict[str, Any]:
+    init()
+    uid, fid = int(user_id), int(request_id)
+    with store() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM friend_compare_requests "
+            "WHERE id = ? AND friend_id = ? AND status = 'pending'",
+            (fid, uid),
+        ).fetchone()
+        if not row:
+            raise ValueError("No pending comparison request found.")
+        if not _friendship_between(conn, uid, int(row["requester_id"])):
+            raise PermissionError("You can only compare with accepted friends.")
+        expires_at = int(time.time()) + COMPARE_ACCESS_TTL
+        conn.execute(
+            "UPDATE friend_compare_requests SET status = 'accepted', "
+            "accepted_at = ?, expires_at = ? WHERE id = ?",
+            (db.utcnow(), expires_at, row["id"]),
+        )
+        return {
+            "ok": True,
+            "status": "accepted",
+            "request_id": int(row["id"]),
+            "expires_at": expires_at,
+            **_friend_summary(conn, uid),
+        }
+
+
+def decline_compare(user_id: int, requester_id: int) -> dict[str, Any]:
+    init()
+    uid, rid = int(user_id), int(requester_id)
+    with store() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM friend_compare_requests "
+            "WHERE requester_id = ? AND friend_id = ? AND status = 'pending'",
+            (rid, uid),
+        ).fetchone()
+        if not row:
+            raise ValueError("No pending comparison request from this user.")
+        conn.execute("DELETE FROM friend_compare_requests WHERE id = ?", (row["id"],))
+        return {"ok": True, "status": "declined", **_friend_summary(conn, uid)}
+
+
+def cancel_compare(user_id: int, friend_id: int) -> dict[str, Any]:
+    init()
+    uid, fid = int(user_id), int(friend_id)
+    with store() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM friend_compare_requests "
+            "WHERE requester_id = ? AND friend_id = ? AND status = 'pending'",
+            (uid, fid),
+        ).fetchone()
+        if not row:
+            raise ValueError("No pending comparison request to cancel.")
+        conn.execute("DELETE FROM friend_compare_requests WHERE id = ?", (row["id"],))
+        return {"ok": True, "status": "cancelled", **_friend_summary(conn, uid)}
+
+
+def _active_user(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (int(user_id),)).fetchone()
+    if not row or row["disabled"]:
+        raise ValueError("Unknown user.")
+    return row
+
+
+def are_friends(user_a: int, user_b: int) -> bool:
+    init()
+    with store() as conn:
+        row = _friendship_between(conn, int(user_a), int(user_b))
+    return bool(row and row["status"] == "accepted")
+
+
+def request_friend(user_id: int, target_id: int) -> dict[str, Any]:
+    init()
+    uid, tid = int(user_id), int(target_id)
+    if uid == tid:
+        raise ValueError("You cannot add yourself as a friend.")
+    with store() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _active_user(conn, uid)
+        _active_user(conn, tid)
+        row = _friendship_between(conn, uid, tid)
+        if row and row["status"] == "accepted":
+            raise ValueError("Already friends.")
+        if row and row["status"] == "pending":
+            if int(row["requester_id"]) == tid and int(row["addressee_id"]) == uid:
+                now = db.utcnow()
+                conn.execute(
+                    "UPDATE friendships SET status = 'accepted', accepted_at = ? WHERE id = ?",
+                    (now, row["id"]),
+                )
+                return {"ok": True, "status": "accepted", **_friend_summary(conn, uid)}
+            raise ValueError("Friend request already sent.")
+        conn.execute(
+            "INSERT INTO friendships(requester_id, addressee_id, status, created_at) "
+            "VALUES (?, ?, 'pending', ?)",
+            (uid, tid, db.utcnow()),
+        )
+        return {"ok": True, "status": "pending", **_friend_summary(conn, uid)}
+
+
+def accept_friend(user_id: int, requester_id: int) -> dict[str, Any]:
+    init()
+    uid, rid = int(user_id), int(requester_id)
+    with store() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM friendships WHERE requester_id = ? AND addressee_id = ? "
+            "AND status = 'pending'",
+            (rid, uid),
+        ).fetchone()
+        if not row:
+            raise ValueError("No pending friend request from this user.")
+        conn.execute(
+            "UPDATE friendships SET status = 'accepted', accepted_at = ? WHERE id = ?",
+            (db.utcnow(), row["id"]),
+        )
+        return {"ok": True, "status": "accepted", **_friend_summary(conn, uid)}
+
+
+def accept_friend_request(user_id: int, request_id: int) -> dict[str, Any]:
+    init()
+    uid, fid = int(user_id), int(request_id)
+    with store() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM friendships WHERE id = ? AND addressee_id = ? AND status = 'pending'",
+            (fid, uid),
+        ).fetchone()
+        if not row:
+            raise ValueError("No pending friend request found.")
+        conn.execute(
+            "UPDATE friendships SET status = 'accepted', accepted_at = ? WHERE id = ?",
+            (db.utcnow(), row["id"]),
+        )
+        return {"ok": True, "status": "accepted", **_friend_summary(conn, uid)}
+
+
+def remove_friend(user_id: int, other_id: int) -> dict[str, Any]:
+    init()
+    uid, oid = int(user_id), int(other_id)
+    with store() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _friendship_between(conn, uid, oid)
+        if not row:
+            raise ValueError("No friendship or request found.")
+        conn.execute("DELETE FROM friendships WHERE id = ?", (row["id"],))
+        conn.execute(
+            "DELETE FROM friend_compare_requests WHERE pair_key = ?",
+            (_pair_key(uid, oid),),
+        )
+        return {"ok": True, "status": "removed", **_friend_summary(conn, uid)}
+
+
+def decline_friend(user_id: int, requester_id: int) -> dict[str, Any]:
+    init()
+    uid, rid = int(user_id), int(requester_id)
+    with store() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM friendships WHERE requester_id = ? AND addressee_id = ? "
+            "AND status = 'pending'",
+            (rid, uid),
+        ).fetchone()
+        if not row:
+            raise ValueError("No pending friend request from this user.")
+        conn.execute("DELETE FROM friendships WHERE id = ?", (row["id"],))
+        return {"ok": True, "status": "declined", **_friend_summary(conn, uid)}

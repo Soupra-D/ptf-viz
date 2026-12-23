@@ -31,6 +31,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9m7 10V5m7 14v-7M3 21h18M3 7l5-4 5 5 5-6 3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span>Compare</span>
         </a>
+        <a href="#friends" class="nav-item" data-view="friends">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 11c1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3 1.34 3 3 3Zm-8 0c1.66 0 3-1.34 3-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3Zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5C15 14.17 10.33 13 8 13Zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5Z"/></svg>
+          <span>Friends</span>
+        </a>
         <a href="#holdings" class="nav-item" data-view="holdings">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v4H3V6Zm0 8h18v4H3v-4Zm3-6h.01M6 14h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           <span>Holdings</span>
@@ -92,6 +96,7 @@
 
         <div id="overviewContent" hidden>
           <div class="hero card" id="hero"></div>
+          <div class="bucket-hero-grid" id="bucketHeroes"></div>
           <div class="kpi-grid" id="kpis"></div>
 
           <div class="card">
@@ -241,6 +246,100 @@
             <div class="chart-wrap"><canvas id="compareAnnualChart"></canvas></div>
           </div>
           <div id="compareWarnings"></div>
+        </div>
+      </section>
+
+      <!-- Friends -->
+      <section id="view-friends" class="view" data-view="friends" hidden>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Friends</h2>
+              <p class="muted">Find other users, send friend requests and accept requests. Once you are friends, you can compare your portfolios.</p>
+            </div>
+            <button class="btn ghost small" id="friendsRefreshBtn" type="button">Refresh</button>
+          </div>
+          <div id="friendsNotice"></div>
+          <div id="friendsIncoming"></div>
+          <div id="friendsCompareRequests"></div>
+          <h3 class="friends-section-title">Your friends</h3>
+          <div id="friendsList" class="friends-list"></div>
+          <h3 class="friends-section-title">Find people</h3>
+          <div class="friends-tools">
+            <input id="friendsSearch" class="search-input" type="search" placeholder="Search users…" aria-label="Search users">
+          </div>
+          <div id="friendsDirectory" class="friends-list"></div>
+        </div>
+
+        <div id="friendCompareSection" hidden>
+          <div class="card compare-bar">
+            <div class="card-head">
+              <div>
+                <h2 id="friendCompareHeading">Compare with a friend</h2>
+                <p class="muted">Choose CTO, PEA, BTC or any combination for each portfolio. Both series are indexed to 100 at the start of the selected window.</p>
+              </div>
+            </div>
+            <div class="seg" id="friendComparePeriods">
+              <button type="button" data-period="1M">1M</button>
+              <button type="button" data-period="6M">6M</button>
+              <button type="button" data-period="YTD">YTD</button>
+              <button type="button" data-period="1Y" class="active">1Y</button>
+              <button type="button" data-period="5Y">5Y</button>
+              <button type="button" data-period="ALL">All</button>
+            </div>
+            <div class="friend-scopes">
+              <div class="compare-scope">
+                <span class="muted">Your scope</span>
+                <div class="scope-checks" id="friendOwnScopes">
+                  <label class="scope-check"><input type="checkbox" value="cto" checked> CTO</label>
+                  <label class="scope-check"><input type="checkbox" value="pea" checked> PEA</label>
+                  <label class="scope-check"><input type="checkbox" value="btc" checked> BTC</label>
+                </div>
+              </div>
+              <div class="compare-scope">
+                <span class="muted">Friend's scope</span>
+                <div class="scope-checks" id="friendScopes">
+                  <label class="scope-check"><input type="checkbox" value="cto" checked> CTO</label>
+                  <label class="scope-check"><input type="checkbox" value="pea" checked> PEA</label>
+                  <label class="scope-check"><input type="checkbox" value="btc" checked> BTC</label>
+                </div>
+              </div>
+            </div>
+            <div id="friendCompareInfo"></div>
+          </div>
+          <div id="friendCompareEmpty" class="empty-state compact" hidden>
+            <div class="empty-icon">⇄</div>
+            <h2>Choose a friend to compare</h2>
+            <p>Accepted friends appear in the list above. Click Compare next to a friend to start.</p>
+          </div>
+          <div id="friendCompareContent" hidden>
+            <div id="friendCompareHeader"></div>
+            <div class="kpi-grid four" id="friendCompareCards"></div>
+            <div class="card chart-card">
+              <div class="card-head">
+                <div>
+                  <h2 id="friendCompareChartTitle">Portfolio comparison</h2>
+                  <p class="muted" id="friendCompareChartSub">Both indexed to 100 at the start of the window.</p>
+                </div>
+              </div>
+              <div class="chart-wrap tall"><canvas id="friendCompareChart"></canvas></div>
+            </div>
+            <div class="two-col">
+              <div class="card">
+                <div class="card-head"><div><h2>Returns by period</h2><p class="muted">Same window for both portfolios.</p></div></div>
+                <div class="table-wrap" id="friendComparePeriodTable"></div>
+              </div>
+              <div class="card">
+                <div class="card-head"><div><h2>Risk &amp; relative metrics</h2><p class="muted">Based on daily returns over the selected window.</p></div></div>
+                <div class="table-wrap" id="friendCompareRiskTable"></div>
+              </div>
+            </div>
+            <div class="card chart-card">
+              <div class="card-head"><div><h2>Annual returns</h2><p class="muted">Calendar-year performance, both in EUR.</p></div></div>
+              <div class="chart-wrap"><canvas id="friendCompareAnnualChart"></canvas></div>
+            </div>
+            <div id="friendCompareWarnings"></div>
+          </div>
         </div>
       </section>
 
