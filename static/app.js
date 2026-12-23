@@ -29,6 +29,18 @@ const state = {
   compareTicker: '',
   compare: null,
   compareRequest: 0,
+  friends: null,
+  friendsSearch: '',
+  friendsPolling: null,
+  friendCompareId: null,
+  friendCompareName: '',
+  friendComparePeriod: '1Y',
+  friendCompareOwnScopes: ['cto', 'pea', 'btc'],
+  friendCompareFriendScopes: ['cto', 'pea', 'btc'],
+  friendCompare: null,
+  friendCompareRequest: 0,
+  friendCompareExpiresAt: null,
+  friendCompareTimer: null,
   holdingsBucket: 'ALL',
   holdingsSearch: '',
   tx: { limit: 50, offset: 0, account: '', type: '', q: '' },
@@ -465,6 +477,7 @@ async function triggerRefresh(force = true) {
 const VIEW_META = {
   overview: ['Overview', 'Your portfolio at a glance'],
   compare: ['Compare', 'Benchmark your portfolio against an index or ETF'],
+  friends: ['Friends', 'Add friends and compare your portfolios'],
   holdings: ['Holdings', 'Positions, cost basis and current value'],
   activity: ['Activity', 'All imported transactions'],
   import: ['Import', 'Load and deduplicate transaction history'],
@@ -475,6 +488,8 @@ async function route() {
   const hash = (location.hash || '#overview').replace(/^#/, '');
   const view = VIEW_META[hash] ? hash : 'overview';
   state.route = view;
+  if (view === 'friends') startFriendsPolling();
+  else stopFriendsPolling();
   $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
   $$('.view').forEach((section) => {
     const active = section.dataset.view === view;
@@ -498,6 +513,7 @@ async function reloadCurrentView() {
     if (state.compareTicker) await loadCompare(state.compareTicker, state.comparePeriod);
     else await enterCompare();
   }
+  else if (state.route === 'friends') await loadFriends();
   else if (state.route === 'holdings') await loadHoldings();
   else if (state.route === 'activity') await loadActivity();
   else if (state.route === 'import') { await loadImportHistory(); await refreshState(); }
@@ -536,6 +552,28 @@ async function loadOverview() {
 }
 
 function renderOverview(s) {
+  const periods = s.periods || {};
+  const risk = s.risk || {};
+  const all = periods.ALL || {};
+  const buckets = s.buckets || {};
+  const start = s.inception ? dateLong(s.inception) : '';
+  $('#hero').innerHTML = `
+    <div>
+      <div class="hero-totals">
+        <div class="hero-total">
+          <div class="hero-label">Total</div>
+          <div class="hero-value">${money(s.total_value)}</div>
+        </div>
+      </div>
+      <div class="hero-delta">
+        <span class="sub">Total portfolio value including cash · since ${esc(start)}</span>
+      </div>
+      ${s.mode === 'holdings' ? '<div class="hero-delta"><span class="sub">Holdings-only valuation: cash deposits/withdrawals are not included.</span></div>' : ''}
+    </div>
+    <div class="hero-side">
+      <div class="hero-stat"><span>All-time return</span><strong>${pct(all.return)}</strong><small>TWR, net of cash flows</small></div>
+      <div class="hero-stat"><span>Annualised return</span><strong>${pct(risk.cagr)}</strong><small>CAGR since inception</small></div>
+      <div class="hero-stat"><spafunction renderOverview(s) {
   const periods = s.periods || {};
   const risk = s.risk || {};
   const all = periods.ALL || {};
@@ -628,27 +666,7 @@ function renderOverview(s) {
   renderWarnings('overviewWarnings', s.warnings || []);
 }
 
-function renderAllocation(s) {
-  const byBucket = (s.allocation && s.allocation.by_bucket) || {};
-  const keys = ['CTO', 'PEA', 'BTC'].filter((k) => (byBucket[k] || 0) > 0.005);
-  const values = keys.map((k) => byBucket[k]);
-  const colors = keys.map((k) => BUCKET_COLORS[k]);
-  const total = values.reduce((a, b) => a + b, 0);
-  $('#allocLegend').innerHTML = keys.length ? keys.map((k) => {
-    const value = byBucket[k];
-    return `<div class="legend-item"><span class="legend-dot" style="--c:${BUCKET_COLORS[k]}"></span><strong>${k}</strong><span>${money(value, 0)} · ${total ? (value / total * 100).toFixed(1) : '0.0'}%</span></div>`;
-  }).join('') : '<span class="muted">No positions yet</span>';
-  if (!keys.length) {
-    destroyChart('allocChart');
-    return;
-  }
-  doughnutChart('allocChart', keys, values, colors, keys.map((k) => `${k} — ${BUCKET_SUBTITLE[k]}`));
-}
-
-function renderAnnualChart(rows, octoberRows) {
-  const years = $('#meanYears');
-  const windows = [[rows, '#mean'], [octoberRows, '#octMean']].map(([periods, prefix]) => {
-    const complete = periods.filter(r => !r.partial && isNum(r.portfolio));
+ && isNum(r.portfolio));
     function showWindow(suffix, n) {
       const sample = Number.isSafeInteger(n) && n > 0 ? complete.slice(-n) : [];
       const count = sample.length;
@@ -961,6 +979,480 @@ function renderCompare(c) {
     destroyChart('compareAnnualChart');
   }
   renderWarnings('compareWarnings', c.warnings || []);
+}
+
+// ---------------------------------------------------------------------------
+// Friends
+// ---------------------------------------------------------------------------
+
+function friendAvatar(name) {
+  return `<div class="friend-avatar">${esc(initials(name))}</div>`;
+}
+
+function friendRow(person, actions) {
+  return `<div class="friend-row" data-user-id="${esc(person.id)}">
+    <div class="friend-person">
+      ${friendAvatar(person.name)}
+      <div>
+        <strong>${esc(person.name)}</strong>
+        <span>${esc(person.sub || '')}</span>
+      </div>
+    </div>
+    <div class="friend-actions">${actions}</div>
+  </div>`;
+}
+
+async function loadFriends() {
+  const data = await api('/api/friends');
+  state.friends = data;
+  renderFriends();
+  if (state.friendCompareId) {
+    const friend = (data.friends || []).find((item) => Number(item.id) === Number(state.friendCompareId));
+    if (friend) {
+      state.friendCompareName = friend.name;
+      await loadFriendCompare();
+    } else {
+      clearFriendCompare();
+    }
+  }
+}
+
+function compareMinutesLeft(expiresAt) {
+  if (!isNum(expiresAt)) return null;
+  const ms = expiresAt * 1000 - Date.now();
+  if (ms <= 0) return 0;
+  return Math.ceil(ms / 60000);
+}
+
+function friendCompareControls(person) {
+  const status = person.compare_status || 'none';
+  const id = esc(person.id);
+  const name = esc(person.name || '');
+  if (status === 'active') {
+    const mins = compareMinutesLeft(person.compare_expires_at);
+    if (mins > 0) {
+      return `<span class="badge positive sm">Compare active${mins != null ? ` · ${mins} min left` : ''}</span>
+        <button class="btn primary small" type="button" data-friend-action="compare" data-user-id="${id}" data-user-name="${name}">Compare</button>`;
+    }
+    return `<span class="badge neutral sm">Compare expired</span>
+      <button class="btn primary small" type="button" data-compare-action="request" data-user-id="${id}">Request again</button>`;
+  }
+  if (status === 'pending_outgoing') {
+    return `<span class="badge amber sm">Compare requested</span>
+      <button class="btn ghost small" type="button" data-compare-action="cancel" data-user-id="${id}">Cancel</button>`;
+  }
+  if (status === 'pending_incoming') {
+    return `<span class="badge amber sm">Wants to compare</span>
+      <button class="btn primary small" type="button" data-compare-action="accept" data-user-id="${id}">Accept</button>
+      <button class="btn ghost small" type="button" data-compare-action="decline" data-user-id="${id}">Decline</button>`;
+  }
+  if (status === 'expired') {
+    return `<span class="badge neutral sm">Compare expired</span>
+      <button class="btn primary small" type="button" data-compare-action="request" data-user-id="${id}">Request again</button>`;
+  }
+  return `<button class="btn primary small" type="button" data-compare-action="request" data-user-id="${id}">Request compare</button>`;
+}
+
+function renderFriends() {
+  const data = state.friends || {
+    friends: [], incoming: [], outgoing: [], compare_incoming: [], compare_outgoing: [], users: [],
+  };
+  const notice = $('#friendsNotice');
+  if (notice) {
+    const messages = [];
+    const friendCount = (data.incoming || []).length;
+    const compareCount = (data.compare_incoming || []).length;
+    if (friendCount) messages.push(`${friendCount} friend request${friendCount === 1 ? '' : 's'}`);
+    if (compareCount) messages.push(`${compareCount} comparison request${compareCount === 1 ? '' : 's'}`);
+    notice.innerHTML = messages.length
+      ? `<div class="banner"><span>You have pending ${messages.join(' and ')}.</span></div>`
+      : '';
+  }
+
+  const incoming = data.incoming || [];
+  const incomingBox = $('#friendsIncoming');
+  if (incomingBox) {
+    incomingBox.innerHTML = incoming.length
+      ? `<h3 class="friends-section-title">Friend requests</h3>
+        <div class="friends-list">${incoming.map((person) => friendRow(
+          { ...person, sub: `Sent ${timeAgo(person.created_at)}` },
+          `<button class="btn primary small" type="button" data-friend-action="accept" data-user-id="${esc(person.id)}">Accept</button>
+           <button class="btn ghost small" type="button" data-friend-action="decline" data-user-id="${esc(person.id)}">Decline</button>`
+        )).join('')}</div>`
+      : '';
+  }
+
+  const compareIncoming = data.compare_incoming || [];
+  const compareBox = $('#friendsCompareRequests');
+  if (compareBox) {
+    compareBox.innerHTML = compareIncoming.length
+      ? `<h3 class="friends-section-title">Comparison requests</h3>
+        <div class="friends-list">${compareIncoming.map((person) => friendRow(
+          { ...person, sub: `Wants to compare · sent ${timeAgo(person.created_at)}` },
+          `<button class="btn primary small" type="button" data-compare-action="accept" data-user-id="${esc(person.user_id)}">Accept · 15 min</button>
+           <button class="btn ghost small" type="button" data-compare-action="decline" data-user-id="${esc(person.user_id)}">Decline</button>`
+        )).join('')}</div>`
+      : '';
+  }
+
+  const friends = data.friends || [];
+  const list = $('#friendsList');
+  if (list) {
+    list.innerHTML = friends.length
+      ? friends.map((person) => friendRow(
+          { ...person, sub: `Friends since ${dateLong(person.since)}` },
+          `${friendCompareControls(person)}
+           <button class="btn ghost small" type="button" data-friend-action="remove" data-user-id="${esc(person.id)}">Remove</button>`
+        )).join('')
+      : '<div class="placeholder">No friends yet. Send a request to another user below.</div>';
+  }
+  renderFriendsDirectory();
+}
+
+function renderFriendsDirectory() {
+  const data = state.friends || { users: [] };
+  const container = $('#friendsDirectory');
+  if (!container) return;
+  const query = String(state.friendsSearch || '').trim().toLowerCase();
+  const users = (data.users || []).filter((person) => !query || person.name.toLowerCase().includes(query));
+  if (!users.length) {
+    container.innerHTML = `<div class="placeholder">${query ? 'No users match this search.' : 'No other users found.'}</div>`;
+    return;
+  }
+  container.innerHTML = users.map((person) => {
+    const rel = person.relationship || 'none';
+    let actions = '';
+    if (rel === 'friends') {
+      actions = `<span class="badge positive">Friends</span> ${friendCompareControls(person)}`;
+    } else if (rel === 'pending_outgoing') {
+      actions = `<span class="badge amber">Requested</span>
+        <button class="btn ghost small" type="button" data-friend-action="remove" data-user-id="${esc(person.id)}">Cancel</button>`;
+    } else if (rel === 'pending_incoming') {
+      actions = `<button class="btn primary small" type="button" data-friend-action="accept" data-user-id="${esc(person.id)}">Accept</button>
+        <button class="btn ghost small" type="button" data-friend-action="decline" data-user-id="${esc(person.id)}">Decline</button>`;
+    } else {
+      actions = `<button class="btn primary small" type="button" data-friend-action="request" data-user-id="${esc(person.id)}">Add friend</button>`;
+    }
+    return friendRow(person, actions);
+  }).join('');
+}
+
+async function compareAction(action, userId) {
+  const paths = {
+    request: '/api/friends/compare/request',
+    accept: '/api/friends/compare/accept',
+    decline: '/api/friends/compare/decline',
+    cancel: '/api/friends/compare/cancel',
+  };
+  const path = paths[action];
+  if (!path) return;
+  try {
+    const data = await api(path, { method: 'POST', body: { user_id: Number(userId) } });
+    state.friends = data;
+    renderFriends();
+    const messages = {
+      request: data.status === 'accepted'
+        ? 'Comparison accepted · 15 min access'
+        : 'Comparison request sent',
+      accept: 'Comparison accepted · 15 min access',
+      decline: 'Comparison request declined',
+      cancel: 'Comparison request cancelled',
+    };
+    toast(messages[action] || 'Updated comparison requests');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function startFriendsPolling() {
+  if (state.friendsPolling) return;
+  state.friendsPolling = setInterval(async () => {
+    if (state.route !== 'friends') { stopFriendsPolling(); return; }
+    try {
+      const data = await api('/api/friends');
+      state.friends = data;
+      renderFriends();
+      if (state.friendCompareId) {
+        const friend = (data.friends || []).find((item) => Number(item.id) === Number(state.friendCompareId));
+        if (!friend || friend.compare_status !== 'active') {
+          clearFriendCompare();
+          toast('Comparison access expired. Request again to continue.', true);
+        }
+      }
+    } catch (_) { /* keep polling silently */ }
+  }, 5000);
+}
+
+function stopFriendsPolling() {
+  if (state.friendsPolling) {
+    clearInterval(state.friendsPolling);
+    state.friendsPolling = null;
+  }
+}
+
+async function friendAction(action, userId) {
+  const paths = {
+    request: '/api/friends/request',
+    accept: '/api/friends/accept',
+    decline: '/api/friends/decline',
+    remove: '/api/friends/remove',
+  };
+  const path = paths[action];
+  if (!path) return;
+  try {
+    const data = await api(path, { method: 'POST', body: { user_id: Number(userId) } });
+    state.friends = data;
+    if (action === 'remove' && Number(state.friendCompareId) === Number(userId)) {
+      clearFriendCompare();
+    }
+    renderFriends();
+    const messages = {
+      request: data.status === 'accepted' ? 'Friend request accepted' : 'Friend request sent',
+      accept: 'Friend added',
+      decline: 'Friend request declined',
+      remove: 'Updated friends',
+    };
+    toast(messages[action] || 'Friends updated');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function clearFriendCompare() {
+  state.friendCompareId = null;
+  state.friendCompareName = '';
+  state.friendCompare = null;
+  state.friendCompareExpiresAt = null;
+  state.friendCompareRequest += 1;
+  if (state.friendCompareTimer) {
+    clearTimeout(state.friendCompareTimer);
+    state.friendCompareTimer = null;
+  }
+  const section = $('#friendCompareSection');
+  if (section) section.hidden = true;
+  destroyChart('friendCompareChart');
+  destroyChart('friendCompareAnnualChart');
+}
+
+function scheduleFriendCompareExpiry(expiresAt) {
+  if (state.friendCompareTimer) {
+    clearTimeout(state.friendCompareTimer);
+    state.friendCompareTimer = null;
+  }
+  if (!isNum(expiresAt)) return;
+  const ms = expiresAt * 1000 - Date.now();
+  if (ms <= 0) return;
+  state.friendCompareTimer = setTimeout(() => {
+    if (!state.friendCompareId) return;
+    clearFriendCompare();
+    toast('Comparison access expired after 15 minutes. Request again to continue.', true);
+    loadFriends().catch(() => {});
+  }, Math.min(ms + 100, 2147483647));
+}
+
+function openFriendCompare(friendId, friendName) {
+  state.friendCompareId = Number(friendId);
+  state.friendCompareName = friendName || 'Friend';
+  const section = $('#friendCompareSection');
+  const heading = $('#friendCompareHeading');
+  const content = $('#friendCompareContent');
+  const empty = $('#friendCompareEmpty');
+  if (heading) heading.textContent = `Compare with ${state.friendCompareName}`;
+  if (content) content.hidden = true;
+  if (empty) empty.hidden = true;
+  if (section) {
+    section.hidden = false;
+    section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  syncFriendScopeChecks();
+  loadFriendCompare();
+}
+
+function syncFriendScopeChecks() {
+  const own = new Set(normalizeCompareScopes(state.friendCompareOwnScopes));
+  const friend = new Set(normalizeCompareScopes(state.friendCompareFriendScopes));
+  $$('#friendOwnScopes input[type="checkbox"]').forEach((input) => { input.checked = own.has(input.value); });
+  $$('#friendScopes input[type="checkbox"]').forEach((input) => { input.checked = friend.has(input.value); });
+  state.friendCompareOwnScopes = ['cto', 'pea', 'btc'].filter((key) => own.has(key));
+  state.friendCompareFriendScopes = ['cto', 'pea', 'btc'].filter((key) => friend.has(key));
+}
+
+function friendScopeParam(scopes) {
+  const selected = normalizeCompareScopes(scopes);
+  return selected.length === 3 ? 'all' : selected.join(',');
+}
+
+async function loadFriendCompare() {
+  if (!state.friendCompareId) return;
+  const ownScopes = normalizeCompareScopes(state.friendCompareOwnScopes);
+  const friendScopes = normalizeCompareScopes(state.friendCompareFriendScopes);
+  state.friendCompareOwnScopes = ownScopes;
+  state.friendCompareFriendScopes = friendScopes;
+  const request = ++state.friendCompareRequest;
+  const info = $('#friendCompareInfo');
+  const empty = $('#friendCompareEmpty');
+  const content = $('#friendCompareContent');
+  if (info) info.innerHTML = '<span class="muted">Comparing portfolios…</span>';
+  if ($('#friendCompareHeading')) $('#friendCompareHeading').textContent = `Compare with ${state.friendCompareName || 'friend'}`;
+  try {
+    const data = await api(`/api/friends/compare?friend_id=${encodeURIComponent(state.friendCompareId)}&period=${encodeURIComponent(state.friendComparePeriod)}&scope=${encodeURIComponent(friendScopeParam(ownScopes))}&friend_scope=${encodeURIComponent(friendScopeParam(friendScopes))}`);
+    if (request !== state.friendCompareRequest) return;
+    if (data.empty) {
+      state.friendCompare = null;
+      if (content) content.hidden = true;
+      if (empty) empty.hidden = false;
+      if (info) info.innerHTML = `<span class="badge amber">${esc(data.error || 'No portfolio history to compare.')}</span>`;
+      return;
+    }
+    state.friendCompare = data;
+    state.friendCompareExpiresAt = isNum(data.expires_at) ? data.expires_at : null;
+    scheduleFriendCompareExpiry(state.friendCompareExpiresAt);
+    if (empty) empty.hidden = true;
+    if (content) content.hidden = false;
+    if (info) {
+      info.innerHTML = isNum(data.expires_at)
+        ? `<span class="muted">Comparison access active until ${esc(new Date(data.expires_at * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))} (15 min window).</span>`
+        : '';
+    }
+    renderFriendCompare(data);
+  } catch (err) {
+    if (request !== state.friendCompareRequest) return;
+    state.friendCompare = null;
+    if (content) content.hidden = true;
+    if (empty) empty.hidden = false;
+    if (info) info.innerHTML = `<span class="badge negative">${esc(err.message)}</span>`;
+    toast(err.message, true);
+  }
+}
+
+function renderFriendCompare(c) {
+  const friend = c.friend || {};
+  const friendName = friend.name || state.friendCompareName || 'Friend';
+  const stats = c.stats || {};
+  const row = (c.periods || {})[c.period] || {};
+  const ownLabel = c.scope_label || 'Your portfolio';
+  const friendLabel = c.friend_scope_label || friendName;
+  const friendHeader = $('#friendCompareHeader');
+  if (friendHeader) {
+    friendHeader.innerHTML = `<div class="benchmark-head">
+      <div class="benchmark-title">
+        <div class="benchmark-logo">${esc(initials(friendName))}</div>
+        <div>
+          <strong>You vs ${esc(friendName)}</strong>
+          <span>You: ${esc(ownLabel)} · ${esc(friendName)}: ${esc(friendLabel)}</span>
+        </div>
+      </div>
+      <div class="benchmark-price">
+        <strong>${esc(PERIOD_LABEL[c.period] || c.period)}</strong>
+        <span>${esc(dateLong(c.start))} → ${esc(dateLong(c.end))}${row.partial ? ' · partial history' : ''}</span>
+      </div>
+    </div>`;
+  }
+
+  const ownRisk = stats.own || {};
+  const friendRisk = stats.friend || {};
+  const cards = [
+    {
+      label: `You · ${ownLabel} · ${PERIOD_LABEL[c.period] || c.period}`,
+      value: pct(row.own), cls: signClassPlain(row.own),
+      sub: `annualised ${pct(ownRisk.cagr)}`,
+    },
+    {
+      label: `${friendName} · ${friendLabel} · ${PERIOD_LABEL[c.period] || c.period}`,
+      value: pct(row.friend), cls: signClassPlain(row.friend),
+      sub: `annualised ${pct(friendRisk.cagr)}`,
+    },
+    {
+      label: 'Difference',
+      value: pct(row.diff), cls: signClassPlain(row.diff),
+      sub: isNum(row.diff) ? (row.diff >= 0 ? 'You outperformed' : `${friendName} outperformed`) : 'not enough data',
+    },
+    {
+      label: 'Correlation · Beta',
+      value: isNum(stats.correlation) ? ratio(stats.correlation) : '—',
+      cls: '', sub: `beta ${ratio(stats.beta)} · ${(c.series && c.series.dates ? c.series.dates.length : 0)} observations`,
+    },
+  ];
+  const cardsNode = $('#friendCompareCards');
+  if (cardsNode) {
+    cardsNode.innerHTML = cards.map((k) =>
+      `<div class="kpi"><div class="kpi-label">${esc(k.label)}</div><div class="kpi-value ${k.cls}">${k.value}</div><div class="kpi-sub">${esc(k.sub)}</div></div>`
+    ).join('');
+  }
+
+  const series = c.series || { dates: [], own: [], friend: [] };
+  const labels = series.dates || [];
+  const title = $('#friendCompareChartTitle');
+  if (title) title.textContent = `${ownLabel} vs ${friendLabel}`;
+  const sub = $('#friendCompareChartSub');
+  if (sub) sub.textContent = `Indexed to 100 at ${dateLong(c.start)} · compared through ${dateLong(c.end)} · both in EUR${row.partial ? ' · partial history' : ''}.`;
+  if (labels.length) {
+    lineChart('friendCompareChart', labels, [
+      { label: `You (${ownLabel})`, data: series.own || [], color: COLORS.accent, fill: false, width: 2.5 },
+      { label: `${friendName} (${friendLabel})`, data: series.friend || [], color: COLORS.green, fill: false, width: 2.5, dashed: true },
+    ], {
+      legend: true,
+      titleFormat: (raw) => dateLong(raw),
+      valueFormat: (v) => Number(v).toFixed(2),
+      tickFormat: (v) => Number(v).toFixed(0),
+      maxTicks: 8,
+    });
+  } else {
+    destroyChart('friendCompareChart');
+  }
+
+  const periodRows = PERIODS.map((key) => {
+    const p = (c.periods || {})[key] || {};
+    return `<tr${key === c.period ? ' style="background:#f8f9ff"' : ''}>
+      <td><strong>${esc(PERIOD_LABEL[key] || key)}</strong>${p.partial ? ' <span class="badge amber sm">partial</span>' : ''}</td>
+      <td class="right num ${signClass(p.own)}">${pct(p.own)}</td>
+      <td class="right num ${signClass(p.friend)}">${pct(p.friend)}</td>
+      <td class="right num"><span class="badge ${signClassPlain(p.diff)} sm">${pct(p.diff)}</span></td>
+    </tr>`;
+  }).join('');
+  const periodTable = $('#friendComparePeriodTable');
+  if (periodTable) {
+    periodTable.innerHTML = `<table class="data">
+      <thead><tr><th>Period</th><th class="right">You</th><th class="right">${esc(friendName)}</th><th class="right">Difference</th></tr></thead>
+      <tbody>${periodRows}</tbody></table>`;
+  }
+
+  const riskRow = (label, a, b, rel = '—', fmt = pct) => `<tr>
+    <td>${esc(label)}</td>
+    <td class="right num ${typeof a === 'number' ? signClass(a) : ''}">${fmt(a)}</td>
+    <td class="right num ${typeof b === 'number' ? signClass(b) : ''}">${fmt(b)}</td>
+    <td class="right num">${rel}</td>
+  </tr>`;
+  const riskRows = [
+    riskRow('Annualised return', ownRisk.cagr, friendRisk.cagr),
+    riskRow('Volatility', ownRisk.volatility, friendRisk.volatility, '—', (v) => (isNum(v) ? pctPlain(v) : '—')),
+    riskRow('Sharpe ratio', ownRisk.sharpe, friendRisk.sharpe, '—', (v) => ratio(v)),
+    riskRow('Max drawdown', ownRisk.max_drawdown, friendRisk.max_drawdown, '—', (v) => (isNum(v) ? pctPlain(v) : '—')),
+    riskRow('Beta', null, null, ratio(stats.beta)),
+    riskRow('Correlation', null, null, ratio(stats.correlation)),
+    riskRow('Tracking error', null, null, isNum(stats.tracking_error) ? pctPlain(stats.tracking_error) : '—'),
+    riskRow('Information ratio', null, null, ratio(stats.information_ratio)),
+  ].join('');
+  const riskTable = $('#friendCompareRiskTable');
+  if (riskTable) {
+    riskTable.innerHTML = `<table class="data">
+      <thead><tr><th>Metric</th><th class="right">You</th><th class="right">${esc(friendName)}</th><th class="right">Relative</th></tr></thead>
+      <tbody>${riskRows}</tbody></table>`;
+  }
+
+  const annual = c.annual_returns || [];
+  if (annual.length) {
+    const yearLabels = annual.map((r) => String(r.year));
+    const ownData = annual.map((r) => (isNum(r.own) ? r.own * 100 : null));
+    const friendData = annual.map((r) => (isNum(r.friend) ? r.friend * 100 : null));
+    barChart('friendCompareAnnualChart', yearLabels, [
+      { label: 'You', data: ownData, colors: ownData.map((v) => (isNum(v) && v < 0 ? '#f87171' : COLORS.accent)) },
+      { label: friendName, data: friendData, color: COLORS.green },
+    ], { legend: true, tickFormat: (v) => `${Number(v).toFixed(0)}%` });
+  } else {
+    destroyChart('friendCompareAnnualChart');
+  }
+  renderWarnings('friendCompareWarnings', c.warnings || []);
 }
 
 // ---------------------------------------------------------------------------
@@ -1899,6 +2391,55 @@ function bindEvents() {
     }
     state.compareScopes = normalizeCompareScopes(selected);
     if (state.compareTicker) loadCompare(state.compareTicker, state.comparePeriod, state.compareScopes);
+  });
+
+  // Friends
+  $('#friendsRefreshBtn').addEventListener('click', () => {
+    loadFriends().catch((err) => toast(err.message, true));
+  });
+  $('#friendsSearch').addEventListener('input', (event) => {
+    state.friendsSearch = event.target.value;
+    renderFriendsDirectory();
+  });
+  $('#view-friends').addEventListener('click', (event) => {
+    const compareBtn = event.target.closest('[data-compare-action]');
+    if (compareBtn) {
+      compareAction(compareBtn.dataset.compareAction, compareBtn.dataset.userId);
+      return;
+    }
+    const btn = event.target.closest('[data-friend-action]');
+    if (!btn) return;
+    const action = btn.dataset.friendAction;
+    if (action === 'compare') {
+      openFriendCompare(btn.dataset.userId, btn.dataset.userName);
+      return;
+    }
+    friendAction(action, btn.dataset.userId);
+  });
+  $('#friendComparePeriods').addEventListener('click', (event) => {
+    const btn = event.target.closest('button[data-period]');
+    if (!btn) return;
+    state.friendComparePeriod = btn.dataset.period;
+    $$('#friendComparePeriods button').forEach((b) => b.classList.toggle('active', b === btn));
+    if (state.friendCompareId) loadFriendCompare();
+  });
+  ['friendOwnScopes', 'friendScopes'].forEach((id) => {
+    const node = document.getElementById(id);
+    if (!node) return;
+    node.addEventListener('change', (event) => {
+      const input = event.target.closest('input[type="checkbox"]');
+      if (!input) return;
+      const checked = $$(`#${id} input[type="checkbox"]:checked`).map((box) => box.value);
+      if (!checked.length) {
+        input.checked = true;
+        toast('Select at least one portfolio scope', true);
+        return;
+      }
+      const normalized = normalizeCompareScopes(checked);
+      if (id === 'friendOwnScopes') state.friendCompareOwnScopes = normalized;
+      else state.friendCompareFriendScopes = normalized;
+      if (state.friendCompareId) loadFriendCompare();
+    });
   });
 
   // Overview
