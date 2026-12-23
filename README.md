@@ -52,6 +52,10 @@ copy of Chart.js. There are no external Python dependencies to install.
   five-year DCF projection and historical P/E chart.
 - **Holdings and activity views** — current positions by bucket with cost
   basis and P&L, searchable/filterable transaction history, and CSV export.
+  Each holding has a quick snapshot edit and an **Advanced edit** panel for
+  dated (`YYYY-MM-DD`) buy/sell rows: add, update or delete trades so cost
+  basis, performance history and benchmark comparison are recalculated from
+  the full dated ledger.
 - **Accounts, sessions and user management** — first-run administrator setup,
   password login/logout, HttpOnly server-side sessions, three-attempt account
   lockout, per-user portfolio databases, and an account page for changing
@@ -273,12 +277,16 @@ The frontend uses a small JSON API: `GET /api/health`,
 where `scope` is `all` or a comma-separated subset of `cto`, `pea`, `btc`:
 `GET /api/benchmark/resolve?q=`, `GET /api/refresh/status`,
 `GET /api/stock/providers`, `GET /api/stock-analysis?ticker=&provider=`,
-`GET /api/stock-pe?ticker=&provider=`, `GET /api/export.csv`. Authentication
+`GET /api/stock-pe?ticker=&provider=`, `GET /api/export.csv`,
+`GET /api/holdings/transactions?bucket=&symbol=`. Authentication
 `POST` routes are `/api/auth/setup`, `/api/auth/login` and `/api/auth/logout`;
 account routes are `/api/account/password` and `/api/users/{create,unlock,disable,enable,reset-password,delete}` (admin only). Existing `POST` routes cover
 import/preview (with optional `essentials_only` boolean), manual transactions
-(`POST /api/transactions` or `/api/transactions/manual`), settings, instrument
-overrides, refresh, benchmark testing and data deletion.
+(`POST /api/transactions` or `/api/transactions/manual`), holding snapshot
+edits (`POST /api/holdings/edit`), advanced dated trades
+(`POST /api/holdings/transactions` and `/api/holdings/transactions/delete`,
+aliases under `/api/holdings/advanced`), settings, instrument overrides,
+refresh, benchmark testing and data deletion.
 
 ## Tests
 

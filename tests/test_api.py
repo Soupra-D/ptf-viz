@@ -522,6 +522,93 @@ class ApiTest(TempDbTestCase):
         history = self.call('GET', '/api/imports')[1]['batches']
         self.assertEqual([b['filename'] for b in history], ['Web entry', 'Web entry', 'sample.csv'])
 
+    def test_advanced_holding_trade_edit_updates_history_and_compare(self) -> None:
+        self.import_sample()
+        self.seed_sample_market()
+        chart, resolved = self._stub_benchmark()
+
+        status, trades, _ = self.call(
+            "GET", "/api/holdings/transactions?bucket=CTO&symbol=SYM")
+        self.assertEqual(status, 200, trades)
+        self.assertEqual(len(trades["transactions"]), 1)
+        original = trades["transactions"][0]
+        self.assertEqual((original["type"], original["shares"], original["date"]),
+                         ("BUY", 10.0, day(60)))
+
+        status, data, _ = self.call(
+            "POST", "/api/holdings/transactions", {
+                "bucket": "CTO", "symbol": "SYM", "date": day(30),
+                "type": "BUY", "shares": 5, "price": 100,
+            }, authenticated=False)
+        self.assertEqual(status, 401, data)
+
+        bad_cases = [
+            ({"bucket": "CTO", "symbol": "SYM", "date": "30/12/2025",
+              "type": "BUY", "shares": 1, "price": 100}, "YYYY-MM-DD"),
+            ({"bucket": "CTO", "symbol": "SYM", "date": day(30),
+              "type": "DIVIDEND", "shares": 1, "price": 100}, "BUY or SELL"),
+            ({"bucket": "CTO", "symbol": "SYM", "date": day(30),
+              "type": "BUY", "shares": -1, "price": 100}, "Shares"),
+            ({"bucket": "CTO", "symbol": "NOPE", "date": day(30),
+              "type": "BUY", "shares": 1, "price": 100}, "Holding not found"),
+        ]
+        for body, needle in bad_cases:
+            status, data, _ = self.call("POST", "/api/holdings/transactions", body)
+            self.assertEqual(status, 400, data)
+            self.assertIn(needle, data["error"])
+
+        with mock.patch.object(market, "resolve_ticker", return_value=resolved), \
+             mock.patch.object(market, "fetch_chart", return_value=chart):
+            status, before, _ = self.call("GET", "/api/compare?ticker=BENCH&period=ALL")
+            self.assertEqual(status, 200, before)
+            self.assertAlmostEqual(before["periods"]["ALL"]["portfolio"], 107.22 / 1500.0, places=6)
+
+        status, added, _ = self.call("POST", "/api/holdings/transactions", {
+            "bucket": "CTO", "symbol": "SYM", "date": day(30),
+            "type": "BUY", "shares": 5, "price": 100,
+        })
+        self.assertEqual(status, 200, added)
+        self.assertEqual(added["action"], "added")
+        added_id = added["transaction"]["id"]
+        holding = self.call("GET", "/api/holdings")[1]["holdings"][0]
+        self.assertAlmostEqual(holding["shares"], 15.0)
+        self.assertAlmostEqual(holding["cost"], 1500.0)
+
+        with mock.patch.object(market, "resolve_ticker", return_value=resolved), \
+             mock.patch.object(market, "fetch_chart", return_value=chart):
+            status, after, _ = self.call("GET", "/api/compare?ticker=BENCH&period=ALL")
+            self.assertEqual(status, 200, after)
+            self.assertNotAlmostEqual(
+                after["periods"]["ALL"]["portfolio"],
+                before["periods"]["ALL"]["portfolio"], places=6)
+            self.assertAlmostEqual(after["periods"]["ALL"]["portfolio"], 157.22 / 1500.0, places=6)
+
+        status, edited, _ = self.call("POST", "/api/holdings/transactions", {
+            "id": added_id, "bucket": "CTO", "symbol": "SYM", "date": day(30),
+            "type": "BUY", "shares": 2, "price": 100,
+        })
+        self.assertEqual(status, 200, edited)
+        self.assertEqual(edited["action"], "updated")
+        holding = self.call("GET", "/api/holdings")[1]["holdings"][0]
+        self.assertAlmostEqual(holding["shares"], 12.0)
+        self.assertAlmostEqual(holding["cost"], 1200.0)
+
+        status, deleted, _ = self.call("POST", "/api/holdings/transactions/delete", {
+            "id": added_id, "bucket": "CTO", "symbol": "SYM",
+        })
+        self.assertEqual(status, 200, deleted)
+        self.assertEqual(deleted["action"], "deleted")
+        holding = self.call("GET", "/api/holdings")[1]["holdings"][0]
+        self.assertAlmostEqual(holding["shares"], 10.0)
+        status, trades, _ = self.call(
+            "GET", "/api/holdings/transactions?bucket=CTO&symbol=SYM")
+        self.assertEqual(len(trades["transactions"]), 1)
+        history = self.call("GET", "/api/imports")[1]["batches"]
+        self.assertEqual(
+            [b["filename"] for b in history],
+            ["Advanced edit", "Advanced edit", "Advanced edit", "sample.csv"],
+        )
+
     def test_summary_performance_holdings_and_instruments_after_seed(self) -> None:
         self.import_sample()
         self.seed_sample_market()

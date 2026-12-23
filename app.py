@@ -370,6 +370,12 @@ class FolioHandler(BaseHTTPRequestHandler):
             self._json(analytics.compare(ticker, period, scope))
             return
 
+        if path in ("/api/holdings/transactions", "/api/holdings/advanced"):
+            bucket = query.get("bucket") or query.get("account") or query.get("scope") or ""
+            symbol = query.get("symbol") or query.get("ticker") or ""
+            self._json(importer.list_holding_transactions(bucket, symbol))
+            return
+
         if path == "/api/holdings":
             model = analytics.build_model()
             if model.get("empty"):
@@ -691,10 +697,59 @@ class FolioHandler(BaseHTTPRequestHandler):
             self._json({**result, "refreshing": market.get_refresh_status()})
             return
 
+        if path in (
+            "/api/holdings/transactions", "/api/holdings/advanced",
+            "/api/holdings/transactions/delete", "/api/holdings/advanced/delete",
+        ):
+            model = analytics.build_model()
+            body_bucket = importer.OVERRIDE_BUCKET_ALIASES.get(
+                str(body.get('bucket') or '').strip().upper()
+            )
+            body_symbol = str(body.get('symbol') or '').strip().upper()
+            if model['empty'] or not any(
+                row['bucket'] == body_bucket and row['symbol'] == body_symbol
+                for row in analytics.holdings_table(model)
+            ):
+                raise ValueError('Holding not found in this portfolio.')
+            if path.endswith("/delete"):
+                result = importer.delete_holding_transaction(body)
+                self._json(result)
+                return
+            raw_currency = str(
+                body.get('price_currency') or body.get('currency') or ''
+            ).strip().upper()
+            if raw_currency and raw_currency != 'EUR':
+                currency = importer.OVERRIDE_CURRENCY_ALIASES.get(raw_currency)
+                if not currency:
+                    raise ValueError('Price currency must be EUR, USD or JPY.')
+                if currency != 'EUR' and not db.get_fx().get(currency):
+                    trade_day = date.today()
+                    try:
+                        trade_day = date.fromisoformat(str(body.get('date') or ''))
+                    except ValueError:
+                        pass
+                    start = trade_day - timedelta(days=7)
+                    end = min(date.today(), trade_day + timedelta(days=7))
+                    if end < start:
+                        end = start
+                    rates = market.fetch_fx(start, end, {currency})
+                    if not rates:
+                        raise ValueError(
+                            f'No {currency}/EUR exchange rate available. Try again later.'
+                        )
+                    db.upsert_fx(rates)
+            result = importer.save_holding_transaction(body)
+            self._json(result)
+            return
+
         if path in ("/api/holdings", "/api/holdings/edit"):
             model = analytics.build_model()
+            body_bucket = importer.OVERRIDE_BUCKET_ALIASES.get(
+                str(body.get('bucket') or '').strip().upper()
+            )
+            body_symbol = str(body.get('symbol') or '').strip().upper()
             if model['empty'] or not any(
-                row['bucket'] == body.get('bucket') and row['symbol'] == body.get('symbol')
+                row['bucket'] == body_bucket and row['symbol'] == body_symbol
                 for row in analytics.holdings_table(model)
             ):
                 raise ValueError('Holding not found in this portfolio.')
