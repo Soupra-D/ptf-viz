@@ -290,6 +290,7 @@ function barChart(id, labels, datasets, opts = {}) {
   const canvas = document.getElementById(id);
   if (!canvas) return;
   const tickFormat = opts.tickFormat || ((v) => `${Number(v).toFixed(0)}%`);
+  const grouped = datasets.length > 1;
   const chartDatasets = datasets.map((ds) => ({
     label: ds.label,
     data: ds.data,
@@ -298,10 +299,33 @@ function barChart(id, labels, datasets, opts = {}) {
     borderSkipped: false,
     maxBarThickness: 38,
   }));
+  const tightBars = grouped ? [{
+    id: 'tightBars',
+    beforeDatasetsDraw(chart) {
+      const metas = chart.data.datasets.map((_, idx) => chart.getDatasetMeta(idx));
+      if (metas.some((meta) => meta.hidden)) return;
+      const count = Math.max(...metas.map((meta) => meta.data.length));
+      for (let i = 0; i < count; i += 1) {
+        const els = metas.map((meta) => meta.data[i]).filter((el) => el && isNum(el.x) && isNum(el.width));
+        if (els.length !== metas.length) continue;
+        const center = els.reduce((sum, el) => sum + el.x, 0) / els.length;
+        const current = Math.abs(els[els.length - 1].x - els[0].x);
+        const desired = Math.max(...els.map((el) => el.width)) + 4;
+        if (current <= desired) continue;
+        const step = desired * Math.sign(els[els.length - 1].x - els[0].x || 1);
+        els.forEach((el, idx) => {
+          el.x = center + (idx - (els.length - 1) / 2) * step;
+        });
+      }
+    },
+  }] : [];
   state.charts[id] = new Chart(canvas, {
     type: 'bar',
     data: { labels, datasets: chartDatasets },
+    plugins: tightBars,
     options: {
+      categoryPercentage: 0.8,
+      barPercentage: grouped ? 1 : 0.9,
       interaction: { mode: 'index', intersect: false },
       plugins: {
         legend: {
