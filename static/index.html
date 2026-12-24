@@ -43,6 +43,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           <span>Activity</span>
         </a>
+        <a href="#banks" class="nav-item" data-view="banks">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10h16M5 10V7l7-4 7 4v3M6 10v7m4-7v7m4-7v7m4-7v7M3 20h18M5 17h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Accounts</span>
+        </a>
         <a href="#import" class="nav-item" data-view="import">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span>Import</span>
@@ -390,51 +394,37 @@
         </div>
       </section>
 
+      <!-- Accounts / connected banks -->
+      <section id="view-banks" class="view" data-view="banks" hidden>
+        <div class="hero card" id="banksHero"></div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Connected banks</h2>
+              <p class="muted">Every linked bank account with cash, CTO, PEA and BTC stats. Sync refreshes balances and transactions; disconnecting removes that bank's imported data.</p>
+            </div>
+            <a class="btn ghost small" href="#import">Connect a bank</a>
+          </div>
+          <div class="bucket-hero-grid" id="bankCards"></div>
+        </div>
+        <div id="localBankCard" class="card" hidden></div>
+      </section>
+
       <!-- Import -->
       <section id="view-import" class="view" data-view="import" hidden>
-        <div class="two-col import-grid">
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <h2>Import transactions</h2>
-                <p class="muted">Upload the CSV matching the Trade Republic schema. Re-importing the same file is safe: duplicates are detected.</p>
-              </div>
+        <div class="card bank-connect-card" id="bankConnectCard">
+          <div class="card-head">
+            <div>
+              <h2>Connect a bank</h2>
+              <p class="muted">Link Crédit Agricole, Revolut or Trade Republic through their API sidecars. Connected banks stay synced here and on the Accounts page.</p>
             </div>
-            <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose a CSV file">
-              <div class="drop-icon">↑</div>
-              <strong>Drop your CSV here</strong>
-              <span>or click to browse · commas or semicolons accepted</span>
-              <input type="file" id="fileInput" accept=".csv,text/csv,text/plain" hidden>
-            </div>
-            <div class="or-row"><span>or paste CSV text</span></div>
-            <textarea id="csvText" class="csv-text" placeholder="datetime,date,account_type,category,type,…" spellcheck="false"></textarea>
-            <div class="import-options">
-              <div class="import-checks">
-                <label class="check"><input type="checkbox" id="replaceCheck"> <span>Replace all existing data instead of appending</span></label>
-                <label class="check" title="Keep only portfolio-relevant rows and fields; drop private counterparty, IBAN, payment reference and card data."><input type="checkbox" id="essentialsOnlyCheck" name="essentials_only" value="true"> <span>Import essentials only (portfolio rows and fields, without private metadata)</span></label>
-              </div>
-              <div class="row-actions">
-                <button class="btn ghost" id="previewBtn" type="button">Check import</button>
-                <button class="btn primary" id="importBtn" type="button" disabled>Import</button>
-              </div>
-            </div>
-            <div class="demo-row">
-              <span class="muted">No CSV yet?</span>
-              <button class="btn ghost" id="demoBtn" type="button">Load demo portfolio</button>
-            </div>
+            <span class="badge neutral sm" id="bankConnectCount">0 connected</span>
           </div>
-
-          <div class="card" id="importReportCard">
-            <div class="card-head">
-              <div>
-                <h2>Import report</h2>
-                <p class="muted" id="importReportSub">Check a file to preview duplicates and errors before importing.</p>
-              </div>
-            </div>
-            <div id="importReport" class="report-body">
-              <div class="placeholder">No file checked yet.</div>
-            </div>
+          <div class="bank-provider-grid" id="bankProviders">
+            <div class="placeholder">Loading bank connectors…</div>
           </div>
+          <div class="bank-auth-panel" id="bankAuthPanel" hidden></div>
+          <div class="bank-connection-list" id="bankConnectList"></div>
         </div>
 
         <div class="card">
@@ -511,6 +501,51 @@
             </div>
           </div>
           <div class="table-wrap" id="importHistory"></div>
+        </div>
+
+        <div class="two-col import-grid compact-import">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Import transactions</h2>
+                <p class="muted">Upload the CSV matching the Trade Republic schema. Re-importing the same file is safe: duplicates are detected.</p>
+              </div>
+            </div>
+            <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose a CSV file">
+              <div class="drop-icon">↑</div>
+              <strong>Drop your CSV here</strong>
+              <span>or click to browse · commas or semicolons accepted</span>
+              <input type="file" id="fileInput" accept=".csv,text/csv,text/plain" hidden>
+            </div>
+            <div class="or-row"><span>or paste CSV text</span></div>
+            <textarea id="csvText" class="csv-text" placeholder="datetime,date,account_type,category,type,…" spellcheck="false"></textarea>
+            <div class="import-options">
+              <div class="import-checks">
+                <label class="check"><input type="checkbox" id="replaceCheck"> <span>Replace all existing data instead of appending</span></label>
+                <label class="check" title="Keep only portfolio-relevant rows and fields; drop private counterparty, IBAN, payment reference and card data."><input type="checkbox" id="essentialsOnlyCheck" name="essentials_only" value="true"> <span>Import essentials only (portfolio rows and fields, without private metadata)</span></label>
+              </div>
+              <div class="row-actions">
+                <button class="btn ghost" id="previewBtn" type="button">Check import</button>
+                <button class="btn primary" id="importBtn" type="button" disabled>Import</button>
+              </div>
+            </div>
+            <div class="demo-row">
+              <span class="muted">No CSV yet?</span>
+              <button class="btn ghost" id="demoBtn" type="button">Load demo portfolio</button>
+            </div>
+          </div>
+
+          <div class="card" id="importReportCard">
+            <div class="card-head">
+              <div>
+                <h2>Import report</h2>
+                <p class="muted" id="importReportSub">Check a file to preview duplicates and errors before importing.</p>
+              </div>
+            </div>
+            <div id="importReport" class="report-body">
+              <div class="placeholder">No file checked yet.</div>
+            </div>
+          </div>
         </div>
       </section>
 

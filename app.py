@@ -18,6 +18,9 @@ import logging
 import math
 import mimetypes
 import os
+import select
+import socket
+import ssl
 import sys
 import traceback
 import urllib.parse
@@ -28,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import portfolio
-from portfolio import analytics, auth, db, fundamentals, importer, market
+from portfolio import analytics, auth, connectors, db, fundamentals, importer, market
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -310,6 +313,15 @@ class FolioHandler(BaseHTTPRequestHandler):
                     self._json({"error": "Password change required."}, 403)
                     return
                 self._current_user = user
+                if (
+                    path.startswith("/api/banks/revolut/remote/view/")
+                    and (self.headers.get("Upgrade") or "").strip().lower() == "websocket"
+                ):
+                    process_id = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+                    with auth.user_context(user["id"]):
+                        target = connectors.remote_ws_target(process_id)
+                    self._proxy_websocket(target)
+                    return
                 with auth.user_context(user["id"]):
                     self._api_get(path, self._query())
                 return
@@ -343,11 +355,91 @@ class FolioHandler(BaseHTTPRequestHandler):
             self._error(str(exc), 400)
         except fundamentals.ProviderError as exc:
             self._error(str(exc), 502)
+        except connectors.ConnectorError as exc:
+            self._error(str(exc), getattr(exc, "status", 502))
         except BrokenPipeError:
             pass
         except Exception as exc:  # noqa: BLE001
             log.error("GET %s failed: %s\n%s", self.path, exc, traceback.format_exc())
             self._error(f"Internal error: {exc}", 500)
+
+    def _proxy_websocket(self, target: dict[str, Any]) -> None:
+        """Relay the Revolut sidecar's binary VNC websocket through the app origin."""
+        client = self.connection
+        upstream: socket.socket | None = None
+        try:
+            upstream = socket.create_connection(
+                (target["host"], int(target["port"])), timeout=15,
+            )
+            if target.get("secure"):
+                context = ssl.create_default_context()
+                upstream = context.wrap_socket(
+                    upstream, server_hostname=target["host"],
+                )
+            ws_key = self.headers.get("Sec-WebSocket-Key") or ""
+            ws_version = self.headers.get("Sec-WebSocket-Version") or "13"
+            ws_protocol = self.headers.get("Sec-WebSocket-Protocol")
+            lines = [
+                f"GET {target['path']} HTTP/1.1",
+                f"Host: {target['host']}:{target['port']}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {ws_key}",
+                f"Sec-WebSocket-Version: {ws_version}",
+                "User-Agent: Folio/1.0",
+            ]
+            if ws_protocol:
+                lines.append(f"Sec-WebSocket-Protocol: {ws_protocol}")
+            for key, value in (target.get("headers") or {}).items():
+                lines.append(f"{key}: {value}")
+            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
+            upstream.settimeout(15)
+            response = b""
+            while b"\r\n\r\n" not in response and len(response) < 65536:
+                chunk = upstream.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+            status_line = response.split(b"\r\n", 1)[0]
+            if b" 101 " not in status_line:
+                status = 502
+                parts = status_line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    status = int(parts[1]) if int(parts[1]) in (400, 403, 404, 409) else 502
+                if not response:
+                    self._error("Remote browser is unavailable.", 502)
+                else:
+                    self._error("Remote browser refused the connection.", status)
+                return
+            header_end = response.find(b"\r\n\r\n")
+            if header_end >= 0:
+                client.sendall(response[:header_end + 4])
+                if response[header_end + 4:]:
+                    client.sendall(response[header_end + 4:])
+            else:
+                client.sendall(response)
+            client.setblocking(True)
+            upstream.setblocking(True)
+            upstream.settimeout(None)
+            self.close_connection = True
+            while True:
+                readable, _, _ = select.select([client, upstream], [], [], 30)
+                if not readable:
+                    continue
+                for source in readable:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    destination = upstream if source is client else client
+                    destination.sendall(data)
+        except OSError:
+            log.info("Remote browser websocket relay ended")
+        finally:
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
 
     def _api_public_get(self, path: str) -> None:
         if path == "/api/health":
@@ -576,6 +668,33 @@ class FolioHandler(BaseHTTPRequestHandler):
             self._json({"available": DEMO_FILE.exists()})
             return
 
+        if path == "/api/banks/providers":
+            self._json({"providers": connectors.list_providers()})
+            return
+
+        if path == "/api/banks":
+            self._json({
+                "providers": connectors.list_providers(),
+                "connections": connectors.list_connections(),
+            })
+            return
+
+        if path == "/api/banks/summary":
+            self._json(connectors.bank_summary())
+            return
+
+        if path == "/api/banks/credit-agricole/banks":
+            self._json({"banks": connectors.credit_agricole_banks()})
+            return
+
+        if path.startswith("/api/banks/"):
+            raw_id = path[len("/api/banks/"):].strip("/")
+            if raw_id.isdigit():
+                self._json({"connection": connectors.get_connection_public(int(raw_id))})
+                return
+            self._error("Not found", 404)
+            return
+
         self._error("Not found", 404)
 
     def _instruments_payload(self) -> dict:
@@ -623,6 +742,8 @@ class FolioHandler(BaseHTTPRequestHandler):
             self._error(str(exc), 403)
         except ValueError as exc:
             self._error(str(exc), 400)
+        except connectors.ConnectorError as exc:
+            self._error(str(exc), getattr(exc, "status", 502))
         except BrokenPipeError:
             pass
         except Exception as exc:  # noqa: BLE001
@@ -722,6 +843,40 @@ class FolioHandler(BaseHTTPRequestHandler):
 
         self._error("Not found", 404)
 
+    def _api_banks_post(self, path: str, body: dict) -> None:
+        parts = [part for part in path[len("/api/banks/"):].split("/") if part]
+        if len(parts) == 3 and parts[1] == "auth" and parts[2] == "start":
+            result = connectors.start_auth(parts[0], body)
+            self._json(result)
+            return
+        if not parts or not parts[0].isdigit():
+            self._error("Not found", 404)
+            return
+        connection_id = int(parts[0])
+        if len(parts) == 3 and parts[1] == "auth" and parts[2] == "keypad":
+            self._json(connectors.submit_keypad(connection_id, body))
+            return
+        if len(parts) == 3 and parts[1] == "auth" and parts[2] == "complete":
+            self._json(connectors.complete_auth(connection_id, body))
+            return
+        if len(parts) == 2 and parts[1] == "poll":
+            self._json(connectors.poll_connection(connection_id))
+            return
+        if len(parts) == 2 and parts[1] == "sync":
+            result = connectors.sync_connection(connection_id, body)
+            sync = result.get("sync") or {}
+            if sync.get("imported"):
+                result["refreshing"] = market.get_refresh_status()
+            self._json(result)
+            return
+        if len(parts) == 2 and parts[1] == "cancel":
+            self._json(connectors.cancel_pending(connection_id))
+            return
+        if len(parts) == 2 and parts[1] == "disconnect":
+            self._json(connectors.disconnect_connection(connection_id))
+            return
+        self._error("Not found", 404)
+
     def _api_post(self, path: str, body: dict) -> None:
         if path == "/api/account/password":
             current_password = body.get("current_password")
@@ -798,6 +953,10 @@ class FolioHandler(BaseHTTPRequestHandler):
                 self._json(auth.remove_friend(uid, parse_other_user_id(body)))
                 return
             self._error("Not found", 404)
+            return
+
+        if path.startswith("/api/banks/"):
+            self._api_banks_post(path, body)
             return
 
         if path == "/api/import/preview":

@@ -70,7 +70,9 @@ CREATE TABLE IF NOT EXISTS transactions (
     cash_flow REAL DEFAULT 0,
     external_flow REAL DEFAULT 0,
     import_batch INTEGER,
-    imported_at TEXT
+    imported_at TEXT,
+    connection_id INTEGER,
+    source TEXT DEFAULT 'csv'
 );
 CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);
 CREATE INDEX IF NOT EXISTS idx_tx_symbol ON transactions(symbol);
@@ -152,6 +154,35 @@ CREATE TABLE IF NOT EXISTS fundamental_cache (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (provider, ticker)
 );
+
+CREATE TABLE IF NOT EXISTS bank_connections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    label TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    process_id TEXT,
+    flow TEXT,
+    auth_json TEXT NOT NULL DEFAULT '{}',
+    last_error TEXT,
+    last_sync_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bank_accounts (
+    connection_id INTEGER NOT NULL,
+    external_id TEXT NOT NULL,
+    name TEXT,
+    kind TEXT,
+    bucket TEXT NOT NULL DEFAULT 'CASH',
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    balance REAL NOT NULL DEFAULT 0,
+    balance_eur REAL NOT NULL DEFAULT 0,
+    parent_external_id TEXT,
+    updated_at TEXT,
+    PRIMARY KEY (connection_id, external_id),
+    FOREIGN KEY (connection_id) REFERENCES bank_connections(id) ON DELETE CASCADE
+);
 """
 
 DEFAULT_META = {
@@ -212,6 +243,16 @@ def write_transaction() -> Iterator[None]:
 def init() -> None:
     with _write_lock, db() as conn:
         conn.executescript(SCHEMA)
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
+        }
+        if "connection_id" not in columns:
+            conn.execute("ALTER TABLE transactions ADD COLUMN connection_id INTEGER")
+        if "source" not in columns:
+            conn.execute("ALTER TABLE transactions ADD COLUMN source TEXT DEFAULT 'csv'")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tx_connection ON transactions(connection_id)"
+        )
         for key, value in DEFAULT_META.items():
             conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (key, value))
 
@@ -323,10 +364,13 @@ TX_FIELDS = [
     "fee", "tax", "currency", "original_amount", "original_currency",
     "fx_rate", "description", "transaction_id", "counterparty_name",
     "counterparty_iban", "payment_reference", "mcc_code", "cash_flow",
-    "external_flow", "import_batch", "imported_at",
+    "external_flow", "import_batch", "imported_at", "connection_id", "source",
 ]
 
-TX_EDIT_FIELDS = [f for f in TX_FIELDS if f not in {"import_batch", "imported_at"}]
+TX_EDIT_FIELDS = [
+    f for f in TX_FIELDS
+    if f not in {"import_batch", "imported_at", "connection_id", "source"}
+]
 
 
 def insert_transactions(rows: Iterable[dict], batch_id: int | None = None) -> int:
@@ -663,10 +707,141 @@ def get_batches(limit: int = 20) -> list[dict]:
 
 def delete_all_data() -> None:
     with _write_lock, db() as conn:
-        for table in ("transactions", "prices", "splits", "fx_rates", "instruments", "import_batches", "fundamental_cache", "holding_overrides"):
+        for table in ("transactions", "prices", "splits", "fx_rates", "instruments", "import_batches", "fundamental_cache", "holding_overrides", "bank_accounts", "bank_connections"):
             conn.execute(f"DELETE FROM {table}")
         conn.execute("DELETE FROM sqlite_sequence")
     bump_version()
+
+
+# ---------------------------------------------------------------------------
+# Bank connections and account snapshots
+# ---------------------------------------------------------------------------
+
+
+def _connection_row(row: sqlite3.Row | None) -> dict | None:
+    if row is None:
+        return None
+    item = dict(row)
+    try:
+        item["auth"] = json.loads(item.pop("auth_json", None) or "{}")
+    except json.JSONDecodeError:
+        item["auth"] = {}
+    if not isinstance(item["auth"], dict):
+        item["auth"] = {}
+    return item
+
+
+def create_connection(provider: str, label: str, status: str = "pending") -> dict:
+    now = utcnow()
+    with _write_lock, db() as conn:
+        cur = conn.execute(
+            "INSERT INTO bank_connections(provider, label, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (provider, label, status, now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM bank_connections WHERE id = ?", (cur.lastrowid,)
+        ).fetchone()
+    return _connection_row(row) or {}
+
+
+def get_connection(connection_id: int) -> dict | None:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM bank_connections WHERE id = ?", (int(connection_id),)
+        ).fetchone()
+    return _connection_row(row)
+
+
+def list_connections() -> list[dict]:
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM bank_connections ORDER BY id ASC").fetchall()
+    return [_connection_row(row) or {} for row in rows]
+
+
+def update_connection(connection_id: int, **fields: Any) -> dict | None:
+    allowed = {
+        "label", "status", "process_id", "flow", "last_error", "last_sync_at",
+    }
+    sets: list[str] = []
+    values: list[Any] = []
+    if "auth" in fields and fields["auth"] is not None:
+        sets.append("auth_json = ?")
+        values.append(json.dumps(fields["auth"], ensure_ascii=False))
+    for key, value in fields.items():
+        if key in allowed:
+            sets.append(f"{key} = ?")
+            values.append(value)
+    sets.append("updated_at = ?")
+    values.append(utcnow())
+    values.append(int(connection_id))
+    with _write_lock, db() as conn:
+        cur = conn.execute(
+            f"UPDATE bank_connections SET {', '.join(sets)} WHERE id = ?", values
+        )
+        if not cur.rowcount:
+            return None
+        row = conn.execute(
+            "SELECT * FROM bank_connections WHERE id = ?", (int(connection_id),)
+        ).fetchone()
+    return _connection_row(row)
+
+
+def delete_connection(connection_id: int, *, delete_transactions: bool = True) -> bool:
+    conn_id = int(connection_id)
+    with _write_lock, db() as conn:
+        existed = conn.execute(
+            "SELECT 1 FROM bank_connections WHERE id = ?", (conn_id,)
+        ).fetchone() is not None
+        conn.execute("DELETE FROM bank_accounts WHERE connection_id = ?", (conn_id,))
+        if delete_transactions:
+            conn.execute("DELETE FROM transactions WHERE connection_id = ?", (conn_id,))
+        conn.execute("DELETE FROM bank_connections WHERE id = ?", (conn_id,))
+    if existed:
+        bump_version()
+    return existed
+
+
+def replace_bank_accounts(connection_id: int, accounts: Iterable[dict]) -> int:
+    conn_id = int(connection_id)
+    now = utcnow()
+    rows = list(accounts)
+    with _write_lock, db() as conn:
+        conn.execute("DELETE FROM bank_accounts WHERE connection_id = ?", (conn_id,))
+        for row in rows:
+            conn.execute(
+                "INSERT OR REPLACE INTO bank_accounts("
+                "connection_id, external_id, name, kind, bucket, currency, balance, "
+                "balance_eur, parent_external_id, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    conn_id,
+                    str(row.get("external_id") or ""),
+                    str(row.get("name") or ""),
+                    str(row.get("kind") or ""),
+                    str(row.get("bucket") or "CASH").upper(),
+                    str(row.get("currency") or "EUR").upper(),
+                    float(row.get("balance") or 0.0),
+                    float(row.get("balance_eur") or 0.0),
+                    str(row.get("parent_external_id") or ""),
+                    now,
+                ),
+            )
+    return len(rows)
+
+
+def list_bank_accounts(connection_id: int | None = None) -> list[dict]:
+    with db() as conn:
+        if connection_id is None:
+            rows = conn.execute(
+                "SELECT * FROM bank_accounts ORDER BY connection_id ASC, name ASC"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM bank_accounts WHERE connection_id = ? ORDER BY name ASC",
+                (int(connection_id),),
+            ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def get_stats() -> dict:

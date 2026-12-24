@@ -1090,14 +1090,85 @@ def _warnings(model: dict, holdings: list[dict]) -> list[str]:
 
 
 def summary() -> dict:
+    from . import connectors
+
     model = build_model()
     stats = db.get_stats()
+    account_overview = connectors.overview_account_stats(model)
     if model.get("empty"):
+        if not account_overview["has_accounts"]:
+            return {
+                "empty": True,
+                "stats": stats,
+                "settings": model["ctx"]["settings"],
+                "refreshing": market.get_refresh_status(),
+            }
+        today = date.today()
+        ext = account_overview["external"]
+        bucket_summaries = {
+            key: {
+                "value": ext[key.lower()],
+                "cash": 0.0,
+                "holdings": ext[key.lower()],
+                "invested": ext[key.lower()],
+                "pnl": 0.0,
+                "pnl_pct": None,
+                "periods": {},
+                "risk": {},
+                "realized": 0.0,
+                "unrealized": 0.0,
+                "income": 0.0,
+                "active": abs(ext[key.lower()]) > 1e-9,
+            }
+            for key in ("CTO", "PEA", "BTC")
+        }
+        by_asset: dict[str, float] = {}
+        if abs(ext["cash"]) > 1e-9:
+            by_asset["CASH"] = ext["cash"]
+        for key in ("cto", "pea", "btc"):
+            if abs(ext[key]) > 1e-9:
+                by_asset["CONNECTED_" + key.upper()] = ext[key]
+        during_today = date.today().isoformat()
         return {
-            "empty": True,
+            "empty": False,
+            "total_value": account_overview["total"],
+            "cash": account_overview["cash"],
+            "holdings_value": ext["cto"] + ext["pea"] + ext["btc"],
+            "invested": account_overview["total"],
+            "pnl": 0.0,
+            "pnl_pct": None,
+            "periods": {},
+            "risk": {},
+            "buckets": bucket_summaries,
+            "allocation": {
+                "by_bucket": {
+                    "CTO": ext["cto"], "PEA": ext["pea"], "BTC": ext["btc"],
+                },
+                "by_asset": by_asset,
+                "by_symbol": (
+                    [{"name": "Connected bank cash", "value": ext["cash"]}]
+                    if abs(ext["cash"]) > 1e-9 else []
+                ),
+            },
+            "holdings": [],
+            "annual_returns": [],
+            "october_returns": [],
+            "income": {
+                "dividends": 0.0, "interest": 0.0, "fees": 0.0, "taxes": 0.0,
+                "deposits": 0.0, "withdrawals": 0.0, "realized": 0.0,
+                "unrealized": 0.0, "income": 0.0,
+            },
+            "mode": "full",
+            "inception": during_today,
+            "end": during_today,
             "stats": stats,
             "settings": model["ctx"]["settings"],
+            "warnings": [
+                "No transactions are imported yet. Connected bank balances are shown; "
+                "import transactions for performance analytics."
+            ],
             "refreshing": market.get_refresh_status(),
+            "accounts": account_overview,
         }
     ctx = model["ctx"]
     total = model["total"]
@@ -1148,18 +1219,43 @@ def summary() -> dict:
         if tx.get("type") in EXTERNAL_OUT_TYPES and float(tx.get("external_flow") or 0) < 0
     )
 
+    cash_value = total["cash"][-1] if total["cash"] else 0.0
+    holdings_value = total["holdings"][-1] if total["holdings"] else 0.0
+    allocation = _allocation(model, holdings)
+    external = account_overview["external"]
+    if model["mode"] == "full" and external["total"]:
+        total_value += external["total"]
+        cash_value += external["cash"]
+        holdings_value += external["cto"] + external["pea"] + external["btc"]
+        invested += external["total"]
+        buckets["CTO"]["value"] += external["cto"]
+        buckets["CTO"]["holdings"] += external["cto"]
+        buckets["PEA"]["value"] += external["pea"]
+        buckets["PEA"]["holdings"] += external["pea"]
+        buckets["BTC"]["value"] += external["btc"]
+        buckets["BTC"]["holdings"] += external["btc"]
+        for key, ext_key in (("CTO", "cto"), ("PEA", "pea"), ("BTC", "btc")):
+            if abs(external[ext_key]) > 1e-9:
+                buckets[key]["active"] = True
+                allocation["by_bucket"][key] = allocation["by_bucket"].get(key, 0.0) + external[ext_key]
+        if abs(external["cash"]) > 1e-9:
+            allocation["by_asset"]["CASH"] = allocation["by_asset"].get("CASH", 0.0) + external["cash"]
+        connected_other = external["cto"] + external["pea"] + external["btc"]
+        if abs(connected_other) > 1e-9:
+            allocation["by_asset"]["CONNECTED_ACCOUNTS"] = connected_other
+
     return {
         "empty": False,
         "total_value": total_value,
-        "cash": total["cash"][-1] if total["cash"] else 0.0,
-        "holdings_value": total["holdings"][-1] if total["holdings"] else 0.0,
+        "cash": cash_value,
+        "holdings_value": holdings_value,
         "invested": invested,
         "pnl": pnl,
         "pnl_pct": (pnl / invested) if invested > 0 else None,
         "periods": period_metrics(total, model["market_dates"], inception, end),
         "risk": risk_metrics(total, model["market_dates"], risk_free),
         "buckets": buckets,
-        "allocation": _allocation(model, holdings),
+        "allocation": allocation,
         "holdings": holdings[:100],
         "annual_returns": annual_returns(model),
         "october_returns": annual_returns(model, start_month=10),
@@ -1181,6 +1277,7 @@ def summary() -> dict:
         "settings": ctx["settings"],
         "warnings": _warnings(model, holdings),
         "refreshing": market.get_refresh_status(),
+        "accounts": account_overview,
     }
 
 

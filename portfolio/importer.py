@@ -393,6 +393,8 @@ def normalise_row(raw: dict) -> dict:
         "cash_flow": cash_flow,
         "external_flow": external_flow,
     }
+    row["connection_id"] = raw.get("connection_id")
+    row["source"] = str(raw.get("source") or "csv").strip().lower() or "csv"
     row_hash = hashlib.sha256(_canonical_row(row).encode("utf-8")).hexdigest()
     row["row_hash"] = row_hash
     row["dedup_key"] = f"tid:{transaction_id}" if transaction_id else f"row:{row_hash}"
@@ -510,6 +512,27 @@ def _prepare_rows(text: str, essentials_only: bool = False) -> tuple[list[dict],
     return parse_csv(text, essentials_only=essentials_only)
 
 
+def _scope_rows(
+    rows: list[dict],
+    connection_id: int | None = None,
+    source: str = "csv",
+) -> list[dict]:
+    connection = int(connection_id) if connection_id is not None else None
+    normalized_source = str(source or "csv").strip().lower() or "csv"
+    for row in rows:
+        row["connection_id"] = connection
+        row["source"] = normalized_source
+        if connection is not None:
+            key = row["dedup_key"]
+            if not key.startswith(f"conn:{connection}:"):
+                row["dedup_key"] = f"conn:{connection}:{key}"
+            prefix = f"conn:{connection}:".encode("utf-8")
+            row["row_hash"] = hashlib.sha256(
+                prefix + str(row.get("row_hash") or "").encode("utf-8")
+            ).hexdigest()
+    return rows
+
+
 def preview_import(text: str, replace: bool = False, essentials_only: bool = False) -> dict:
     rows, errors, meta = _prepare_rows(text, essentials_only=essentials_only)
     existing_keys = set() if replace else db.existing_dedup_keys()
@@ -523,8 +546,11 @@ def import_text(
     filename: str = "upload.csv",
     replace: bool = False,
     essentials_only: bool = False,
+    connection_id: int | None = None,
+    source: str = "csv",
 ) -> dict:
     rows, errors, meta = _prepare_rows(text, essentials_only=essentials_only)
+    rows = _scope_rows(rows, connection_id=connection_id, source=source)
     if replace:
         db.delete_all_data()
     existing_keys = set() if replace else db.existing_dedup_keys()
@@ -666,6 +692,7 @@ def create_manual_transaction(payload: dict) -> dict:
         "currency": _upper(payload.get("currency")) or "EUR",
         "description": description,
         "transaction_id": transaction_id,
+        "source": "manual",
     })
     if row["symbol"]:
         db.ensure_instrument(row["symbol"], row["name"], row["asset_class"])
@@ -944,6 +971,11 @@ def save_holding_transaction(payload: dict, batch_id: int | None = None) -> dict
         "advanced_edit": {"action": action, "transaction": row},
     }
     if existing:
+        _scope_rows(
+            [row],
+            connection_id=existing.get("connection_id"),
+            source=existing.get("source") or "csv",
+        )
         saved = db.update_transaction(existing["id"], row)
         if not saved:
             raise ValueError("Transaction not found.")

@@ -1098,3 +1098,204 @@ tr.row-warning td { background: #fffbeb; }
   .bucket-hero-stats { overflow-x: auto; }
   .bucket-hero .hero-stat { min-width: 105px; }
 }
+
+/* Bank connectors ------------------------------------------------------- */
+.bank-connect-card { margin-bottom: 18px; }
+.bank-provider-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.bank-provider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fbfcff;
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color .15s, background .15s, transform .15s;
+}
+.bank-provider:hover { border-color: #a5b4fc; background: #fff; transform: translateY(-1px); }
+.bank-provider-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, var(--accent), #818cf8);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: -.02em;
+}
+.bank-provider-icon.small { width: 28px; height: 28px; border-radius: 8px; font-size: 9px; }
+.bank-provider-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.bank-provider-body strong { font-size: 13px; font-weight: 650; }
+.bank-provider-body span { font-size: 11.5px; line-height: 1.35; color: var(--muted); }
+.bank-provider-body small { font-size: 10px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bank-provider-go { font-size: 11px; font-weight: 650; color: var(--accent); white-space: nowrap; }
+.bank-auth-panel {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line-soft);
+}
+.bank-auth-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.bank-auth-head h3 { margin: 2px 0 0; font-size: 17px; letter-spacing: -.02em; }
+.bank-auth-head .hero-label { color: var(--accent); }
+.bank-auth-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: end; }
+.bank-auth-form > p, .bank-auth-form > .bank-error { grid-column: 1 / -1; margin: 0; }
+.bank-auth-form label { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.bank-auth-form label > span { font-size: 11px; font-weight: 600; color: var(--ink-2); }
+.bank-auth-form input, .bank-auth-form select {
+  height: 34px;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0 9px;
+  background: #fff;
+  outline: none;
+  font-size: 12.5px;
+}
+.bank-auth-form input:focus, .bank-auth-form select:focus { border-color: #a5b4fc; box-shadow: 0 0 0 3px rgba(99, 102, 241, .12); }
+.bank-auth-form .btn { height: 34px; white-space: nowrap; }
+.keypad-panel { display: flex; flex-direction: column; gap: 10px; max-width: 430px; }
+.keypad-panel .muted { margin: 0; font-size: 12px; }
+.keypad-slots { display: flex; gap: 8px; }
+.keypad-slot {
+  width: 34px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #f8fafc;
+  color: var(--muted);
+  font-weight: 700;
+}
+.keypad-slot.filled { border-color: #a5b4fc; background: var(--accent-soft); color: var(--accent); }
+.keypad-grid { display: grid; gap: 7px; }
+.keypad-key {
+  height: 42px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.keypad-key:hover { border-color: #a5b4fc; background: var(--accent-soft); }
+.bank-wait-box { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.bank-wait-box p { margin: 0; font-size: 13px; color: var(--ink-2); }
+.bank-connection-list { display: grid; gap: 8px; margin-top: 14px; }
+.bank-connection-row {
+  display: grid;
+  gap: 8px;
+  padding: 11px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: #fbfcff;
+}
+.bank-connection-main { display: flex; align-items: center; gap: 10px; }
+.bank-connection-info { min-width: 0; flex: 1; }
+.bank-connection-info strong { display: block; font-size: 13px; font-weight: 650; }
+.bank-connection-info span { display: block; color: var(--muted); font-size: 11.5px; }
+.bank-error { color: var(--red); font-size: 12px; line-height: 1.4; }
+.bank-account-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.bank-account-chips span {
+  display: inline-flex;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  color: var(--ink-2);
+  font-size: 11px;
+}
+.revolut-remote-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.revolut-remote-head strong { display: block; font-size: 13px; }
+.revolut-remote-head span { display: block; color: var(--muted); font-size: 11.5px; text-transform: capitalize; }
+.vnc-shell {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 260px;
+  max-height: 68vh;
+  overflow: auto;
+  border-radius: 12px;
+  background: #0f172a;
+  border: 1px solid #1e293b;
+}
+#revolutVncCanvas {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  outline: none;
+  cursor: default;
+  touch-action: none;
+  background: #0f172a;
+}
+.vnc-hint {
+  position: absolute;
+  inset: auto 12px 12px 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, .82);
+  color: #e2e8f0;
+  font-size: 11.5px;
+  text-align: center;
+  pointer-events: none;
+}
+.bank-summary-item {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #fff;
+  padding: 8px;
+  box-shadow: var(--shadow);
+}
+.bank-summary-item .bucket-hero { box-shadow: none; }
+.bucket-hero.bank-hero { --bucket-hero-from: #0f172a; --bucket-hero-to: #334155; }
+.bank-hero-label { display: block; margin-top: 1px; color: rgba(255, 255, 255, .72); font-size: 10px; }
+.bank-summary-meta { display: grid; gap: 8px; padding: 9px 4px 4px; }
+.bank-summary-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--muted); font-size: 11.5px; }
+.bank-summary-meta .bank-account-chips span { background: #f8fafc; border: 1px solid var(--line-soft); }
+.local-bank-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.local-bank-stats .hero-stat { background: #f8fafc; border-color: var(--line-soft); }
+.local-bank-stats .hero-stat span { color: var(--muted); }
+.local-bank-stats .hero-stat strong { color: var(--ink); }
+
+/* Compact CSV import controls at the bottom of Import ---------------- */
+.compact-import { gap: 12px; max-width: 1040px; }
+.compact-import > .card { padding: 14px 16px; }
+.compact-import .card-head { margin-bottom: 10px; }
+.compact-import .card-head h2 { font-size: 15px; }
+.compact-import .card-head p.muted { font-size: 11.5px; }
+.compact-import .dropzone { padding: 16px 12px; border-radius: 11px; }
+.compact-import .drop-icon { width: 30px; height: 30px; font-size: 15px; margin-bottom: 2px; }
+.compact-import .dropzone strong { font-size: 12.5px; }
+.compact-import .dropzone span { font-size: 11px; }
+.compact-import .or-row { margin: 9px 0; font-size: 10.5px; }
+.compact-import .csv-text { min-height: 78px; padding: 8px 10px; font-size: 11px; }
+.compact-import .import-options { margin-top: 9px; gap: 8px; }
+.compact-import .import-checks { gap: 4px; }
+.compact-import .check { font-size: 11px; }
+.compact-import .demo-row { margin-top: 10px; padding-top: 9px; }
+.compact-import .report-body { min-height: 78px; }
+.compact-import .report-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.compact-import .report-stat { padding: 7px 9px; }
+.compact-import .report-stat strong { font-size: 16px; }
+
+@media (max-width: 900px) {
+  .bank-provider-grid { grid-template-columns: 1fr; }
+  .bank-auth-form { grid-template-columns: 1fr; }
+}
+@media (max-width: 720px) {
+  .local-bank-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bank-summary-meta .row-actions { flex-wrap: wrap; }
+}

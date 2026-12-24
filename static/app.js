@@ -59,6 +59,11 @@ const state = {
   importFilename: 'upload.csv',
   importHasFile: false,
   reopenAdvanced: null,
+  bankProviders: [],
+  bankConnections: [],
+  bankAuth: null,
+  bankPolling: null,
+  bankVnc: null,
   charts: {},
 };
 
@@ -504,7 +509,8 @@ const VIEW_META = {
   friends: ['Friends', 'Add friends and compare your portfolios'],
   holdings: ['Holdings', 'Positions, cost basis and current value'],
   activity: ['Activity', 'All imported transactions'],
-  import: ['Import', 'Load and deduplicate transaction history'],
+  banks: ['Accounts', 'Every connected bank and its balances'],
+  import: ['Import', 'Connect banks or load and deduplicate transaction history'],
   settings: ['Settings', 'Valuation, market data and instrument mapping'],
 };
 
@@ -540,7 +546,8 @@ async function reloadCurrentView() {
   else if (state.route === 'friends') await loadFriends();
   else if (state.route === 'holdings') await loadHoldings();
   else if (state.route === 'activity') await loadActivity();
-  else if (state.route === 'import') { await loadImportHistory(); await refreshState(); }
+  else if (state.route === 'banks') await loadBanksPage();
+  else if (state.route === 'import') { await loadImportHistory(); await loadBanksData(); await refreshState(); }
   else if (state.route === 'settings') await loadSettings();
 }
 
@@ -580,25 +587,34 @@ function renderOverview(s) {
   const risk = s.risk || {};
   const all = periods.ALL || {};
   const buckets = s.buckets || {};
+  const accounts = s.accounts || {};
+  const accountCash = isNum(accounts.cash) ? accounts.cash : s.cash;
+  const accountCto = isNum(accounts.cto) ? accounts.cto : ((buckets.CTO || {}).value || 0);
+  const accountBtc = isNum(accounts.btc) ? accounts.btc : ((buckets.BTC || {}).value || 0);
+  const accountPea = isNum(accounts.pea) ? accounts.pea : ((buckets.PEA || {}).value || 0);
   const start = s.inception ? dateLong(s.inception) : '';
+  const bankCount = accounts.connected_count || 0;
   $('#hero').innerHTML = `
     <div>
       <div class="hero-totals">
         <div class="hero-total">
-          <div class="hero-label">Total</div>
-          <div class="hero-value">${money(s.total_value)}</div>
+          <div class="hero-label">Cash balance</div>
+          <div class="hero-value">${money(accountCash)}</div>
         </div>
       </div>
       <div class="hero-delta">
-        <span class="sub">Total portfolio value including cash · since ${esc(start)}</span>
+        <span class="sub">Dedicated cash across all accounts · Total portfolio ${money(s.total_value)} · since ${esc(start)}</span>
+      </div>
+      <div class="hero-delta">
+        <span class="sub">All-time return ${pct(all.return)} · CAGR ${pct(risk.cagr)} · ${bankCount} connected bank${bankCount === 1 ? '' : 's'}</span>
       </div>
       ${s.mode === 'holdings' ? '<div class="hero-delta"><span class="sub">Holdings-only valuation: cash deposits/withdrawals are not included.</span></div>' : ''}
     </div>
     <div class="hero-side">
-      <div class="hero-stat"><span>All-time return</span><strong>${pct(all.return)}</strong><small>TWR, net of cash flows</small></div>
-      <div class="hero-stat"><span>Annualised return</span><strong>${pct(risk.cagr)}</strong><small>CAGR since inception</small></div>
-      <div class="hero-stat"><span>Volatility</span><strong>${isNum(risk.volatility) ? pctPlain(risk.volatility) : '—'}</strong><small>Annualised, daily returns</small></div>
-      <div class="hero-stat"><span>Max drawdown</span><strong>${isNum(risk.max_drawdown) ? pctPlain(risk.max_drawdown) : '—'}</strong><small>Peak to trough</small></div>
+      <div class="hero-stat"><span>Total portfolio</span><strong>${money(s.total_value)}</strong><small>Across every account</small></div>
+      <div class="hero-stat"><span>Cumulative CTO</span><strong>${money(accountCto)}</strong><small>All CTO accounts</small></div>
+      <div class="hero-stat"><span>Cumulative cash</span><strong>${money(accountCash)}</strong><small>Dedicated cash balance</small></div>
+      <div class="hero-stat"><span>Cumulative BTC</span><strong>${money(accountBtc)}</strong><small>All Bitcoin holdings</small></div>
     </div>`;
 
   renderBucketHeroes(s);
@@ -1977,6 +1993,1067 @@ function renderTransactions(rows) {
 }
 
 // ---------------------------------------------------------------------------
+// Bank connectors
+// ---------------------------------------------------------------------------
+
+const BANK_STATUS_LABELS = {
+  pending: 'In progress', connected: 'Connected', expired: 'Session expired', error: 'Needs attention',
+};
+const BANK_PROVIDER_ICONS = { credit_agricole: 'CA', revolut: 'R', trade_republic: 'TR' };
+
+function bankProvider(providerId) {
+  return (state.bankProviders || []).find((p) => p.id === providerId) || null;
+}
+
+function bankStatusBadge(status, authStatus) {
+  const label = authStatus && status === 'pending' ? authStatus.replace(/_/g, ' ').toLowerCase() : (BANK_STATUS_LABELS[status] || status || 'Unknown');
+  const cls = status === 'connected' ? 'positive' : status === 'error' || status === 'expired' ? 'negative' : 'amber';
+  return `<span class="badge ${cls} sm">${esc(label)}</span>`;
+}
+
+function bankSyncMessage(sync) {
+  if (!sync) return '';
+  if (sync.imported != null) {
+    const imported = Number(sync.imported) || 0;
+    const dup = Number(sync.duplicates) || 0;
+    return `${imported} transaction${imported === 1 ? '' : 's'} imported${dup ? `, ${dup} duplicate${dup === 1 ? '' : 's'} skipped` : ''}`;
+  }
+  if (sync.accounts_count != null) return `${sync.accounts_count} account${sync.accounts_count === 1 ? '' : 's'} synced`;
+  return 'Sync complete';
+}
+
+async function loadBanksData() {
+  try {
+    const data = await api('/api/banks');
+    state.bankProviders = data.providers || [];
+    state.bankConnections = data.connections || [];
+    renderBankProviders();
+    renderBankConnectList();
+  } catch (err) {
+    const container = $('#bankProviders');
+    if (container) container.innerHTML = `<div class="placeholder">${esc(err.message)}</div>`;
+    toast(err.message, true);
+  }
+}
+
+function renderBankProviders() {
+  const container = $('#bankProviders');
+  if (!container) return;
+  if (!state.bankProviders.length) {
+    container.innerHTML = '<div class="placeholder">No bank connectors available.</div>';
+    return;
+  }
+  container.innerHTML = state.bankProviders.map((p) => `
+    <button class="bank-provider" type="button" data-bank-action="open" data-provider="${esc(p.id)}">
+      <span class="bank-provider-icon">${esc(BANK_PROVIDER_ICONS[p.id] || p.name.slice(0, 2).toUpperCase())}</span>
+      <span class="bank-provider-body">
+        <strong>${esc(p.name)}</strong>
+        <span>${esc(p.description || '')}</span>
+        <small>${p.key_configured ? 'Sidecar configured' : 'Sidecar key not set'} · ${esc(p.sidecar_url || '')}</small>
+      </span>
+      <span class="bank-provider-go">Connect →</span>
+    </button>`).join('');
+}
+
+function renderBankConnectList() {
+  const container = $('#bankConnectList');
+  const badge = $('#bankConnectCount');
+  const connections = state.bankConnections || [];
+  if (badge) {
+    const connected = connections.filter((c) => c.status === 'connected').length;
+    badge.textContent = `${connected} connected`;
+  }
+  if (!container) return;
+  if (!connections.length) {
+    container.innerHTML = '<div class="placeholder">No bank connections yet. Pick a provider above to link an account.</div>';
+    return;
+  }
+  container.innerHTML = connections.map((c) => {
+    const accounts = c.accounts || [];
+    const actions = [];
+    if (c.status === 'pending') {
+      actions.push(`<button class="btn ghost small" type="button" data-bank-action="cancel" data-id="${c.id}">Cancel</button>`);
+    } else {
+      if (c.can_sync) actions.push(`<button class="btn ghost small" type="button" data-bank-action="sync" data-id="${c.id}">Sync now</button>`);
+      actions.push(`<button class="btn danger small" type="button" data-bank-action="disconnect" data-id="${c.id}">Disconnect</button>`);
+    }
+    return `<div class="bank-connection-row">
+      <div class="bank-connection-main">
+        <span class="bank-provider-icon small">${esc(BANK_PROVIDER_ICONS[c.provider] || '?')}</span>
+        <div class="bank-connection-info">
+          <strong>${esc(c.label)}</strong>
+          <span>${esc(c.provider_name)} · ${accounts.length} account${accounts.length === 1 ? '' : 's'}${c.last_sync_at ? ' · synced ' + esc(timeAgo(c.last_sync_at)) : ''}</span>
+        </div>
+        ${bankStatusBadge(c.status, c.auth_status)}
+      </div>
+      ${c.last_error ? `<div class="bank-error">${esc(c.last_error)}</div>` : ''}
+      ${accounts.length ? `<div class="bank-account-chips">${accounts.map((a) => `<span>${esc(a.name)} · ${money(a.balance_eur)}</span>`).join('')}</div>` : ''}
+      <div class="row-actions">${actions.join('')}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderBankAuthPanel() {
+  const panel = $('#bankAuthPanel');
+  if (!panel) return;
+  const auth = state.bankAuth;
+  if (!auth) {
+    panel.hidden = true;
+    panel.innerHTML = '';
+    destroyBankVnc();
+    return;
+  }
+  panel.hidden = false;
+  const provider = bankProvider(auth.provider) || { name: auth.provider };
+  const closeBtn = '<button class="btn ghost small" type="button" data-bank-action="close-panel">Close</button>';
+  let body = '';
+  if (auth.loading) {
+    body = '<div class="placeholder">Loading bank details…</div>';
+  } else if (auth.provider === 'credit_agricole') {
+    if (auth.stage === 'form') {
+      const banks = auth.banks || [];
+      const options = banks.map((bank, idx) => `<option value="${idx}">${esc(bank.name)}</option>`).join('');
+      body = auth.banksError
+        ? `<div class="bank-error">${esc(auth.banksError)}</div><div class="row-actions"><button class="btn ghost small" type="button" data-bank-action="reload-ca-banks">Retry regional bank list</button></div>`
+        : `<form id="caAuthForm" class="bank-auth-form">
+            <label><span>Connection name</span><input id="caLabel" type="text" placeholder="Crédit Agricole" maxlength="120"></label>
+            <label><span>Regional bank</span><select id="caBank" required>${options || '<option value="">No regional banks returned</option>'}</select></label>
+            <label><span>Customer ID</span><input id="caCustomer" type="text" inputmode="numeric" pattern="[0-9]{6,16}" placeholder="6 to 16 digits" autocomplete="off" required></label>
+            <button class="btn primary" type="submit" ${banks.length ? '' : 'disabled'}>Continue to keypad</button>
+          </form>`;
+    } else if (auth.stage === 'keypad') {
+      const keys = auth.keypad && Array.isArray(auth.keypad.keys) ? auth.keypad.keys : [];
+      const columns = Math.max(2, Number(auth.keypad && auth.keypad.columns) || 4);
+      const chosen = auth.positions || [];
+      const slots = Array.from({ length: 6 }, (_, i) => `<span class="keypad-slot ${chosen[i] != null ? 'filled' : ''}">${chosen[i] != null ? esc(keys[chosen[i]] ?? '•') : '•'}</span>`).join('');
+      const keyButtons = keys.map((keyLabel, idx) => `<button class="keypad-key" type="button" data-bank-action="keypad-key" data-pos="${idx}">${esc(keyLabel)}</button>`).join('');
+      body = `<div class="keypad-panel">
+        <p class="muted">Enter your bank code by tapping the shuffled keypad in order. Only key positions leave your browser.</p>
+        <div class="keypad-slots">${slots}</div>
+        <div class="keypad-grid" style="grid-template-columns:repeat(${columns},minmax(48px,1fr))">${keyButtons}</div>
+        <div class="row-actions">
+          <button class="btn ghost small" type="button" data-bank-action="keypad-back">Backspace</button>
+          <button class="btn ghost small" type="button" data-bank-action="keypad-clear">Clear</button>
+          <button class="btn primary" type="button" data-bank-action="keypad-submit" ${chosen.length === 6 ? '' : 'disabled'}>Validate keypad</button>
+        </div>
+      </div>`;
+    } else if (auth.stage === 'code') {
+      body = `<form id="caCodeForm" class="bank-auth-form">
+        <p class="muted">Your bank sent a one-time code. Enter it to finish signing in.</p>
+        <label><span>One-time code</span><input id="caCode" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus></label>
+        <button class="btn primary" type="submit">Verify code</button>
+      </form>`;
+    } else if (auth.stage === 'approval') {
+      body = `<div class="bank-wait-box"><p>Approve the sign-in in your Crédit Agricole mobile app (SécuriPass).</p>
+        <button class="btn primary" type="button" data-bank-action="ca-continue">I approved — continue</button></div>`;
+    } else if (auth.stage === 'finishing') {
+      body = '<div class="bank-wait-box"><p>Finishing bank sign-in and loading accounts…</p></div>';
+    }
+  } else if (auth.provider === 'trade_republic') {
+    if (auth.stage === 'form') {
+      body = `<form id="trAuthForm" class="bank-auth-form">
+        <label><span>Connection name</span><input id="trLabel" type="text" placeholder="Trade Republic" maxlength="120"></label>
+        <label><span>Phone number</span><input id="trPhone" type="tel" placeholder="+33 6 …" autocomplete="off" required></label>
+        <label><span>PIN or password</span><input id="trPin" type="password" autocomplete="current-password" required></label>
+        <button class="btn primary" type="submit">Continue</button>
+      </form>`;
+    } else if (auth.stage === 'tr_approval') {
+      body = `<div class="bank-wait-box"><p>Confirm the login in the Trade Republic app${auth.countdown ? ` (about ${auth.countdown}s)` : ''}.</p>
+        <button class="btn primary" type="button" data-bank-action="tr-continue">I confirmed — continue</button></div>`;
+    } else if (auth.stage === 'tr_code') {
+      const digits = auth.flow === 'authenticator' ? 6 : 4;
+      body = `<form id="trCodeForm" class="bank-auth-form">
+        <p class="muted">Enter the ${digits}-digit ${auth.flow === 'authenticator' ? 'authenticator' : 'SMS'} code from Trade Republic.</p>
+        <label><span>Code</span><input id="trCode" type="text" inputmode="numeric" maxlength="${digits}" pattern="[0-9]{${digits}}" autocomplete="one-time-code" required autofocus></label>
+        <button class="btn primary" type="submit">Verify code</button>
+      </form>`;
+    } else if (auth.stage === 'finishing') {
+      body = '<div class="bank-wait-box"><p>Finishing Trade Republic sign-in and importing transactions…</p></div>';
+    }
+  } else if (auth.provider === 'revolut') {
+    if (auth.stage === 'form') {
+      body = `<form id="revolutAuthForm" class="bank-auth-form">
+        <label><span>Connection name</span><input id="revolutLabel" type="text" placeholder="Revolut" maxlength="120"></label>
+        <button class="btn primary" type="submit">Start remote browser login</button>
+      </form>`;
+    } else if (auth.stage === 'remote') {
+      body = `<div class="revolut-remote">
+        <div class="revolut-remote-head">
+          <div><strong>Sign in inside the remote browser</strong><span id="revolutRemoteStatus">${esc((auth.remoteStatus || 'WAITING_LOGIN').replace(/_/g, ' ').toLowerCase())}</span></div>
+          <button class="btn ghost small" type="button" data-bank-action="revolut-cancel">Cancel login</button>
+        </div>
+        <div class="vnc-shell"><canvas id="revolutVncCanvas" tabindex="0" aria-label="Revolut remote browser"></canvas><div class="vnc-hint" id="revolutVncHint">Connecting to remote browser…</div></div>
+        <p class="muted">Use the remote browser to sign in to Revolut. When the snapshot is ready, Folio saves the balances automatically.</p>
+      </div>`;
+    }
+  }
+  const authError = auth.error ? `<div class="bank-error">${esc(auth.error)}</div>` : '';
+  panel.innerHTML = `<div class="bank-auth-head"><div><span class="hero-label">Connect bank</span><h3>${esc(provider.name)}</h3></div>${closeBtn}</div>${authError}${body}`;
+  if (auth.provider === 'revolut' && auth.stage === 'remote' && auth.processId) {
+    mountRevolutVnc(auth.processId);
+  } else {
+    destroyBankVnc();
+  }
+}
+
+async function openBankAuthPanel(providerId) {
+  stopBankPolling();
+  destroyBankVnc();
+  state.bankAuth = { provider: providerId, stage: 'form', loading: providerId === 'credit_agricole' };
+  renderBankAuthPanel();
+  if (providerId === 'credit_agricole') {
+    await loadCreditAgricoleBanks();
+  }
+}
+
+async function loadCreditAgricoleBanks() {
+  if (!state.bankAuth || state.bankAuth.provider !== 'credit_agricole') return;
+  state.bankAuth.loading = true;
+  state.bankAuth.banksError = '';
+  renderBankAuthPanel();
+  try {
+    const data = await api('/api/banks/credit-agricole/banks');
+    if (!state.bankAuth || state.bankAuth.provider !== 'credit_agricole') return;
+    state.bankAuth.banks = data.banks || [];
+  } catch (err) {
+    if (!state.bankAuth || state.bankAuth.provider !== 'credit_agricole') return;
+    state.bankAuth.banks = [];
+    state.bankAuth.banksError = err.message;
+  } finally {
+    if (state.bankAuth && state.bankAuth.provider === 'credit_agricole') {
+      state.bankAuth.loading = false;
+      renderBankAuthPanel();
+    }
+  }
+}
+
+async function handleBankAuthFailure(connectionId, err, restore) {
+  toast(err.message, true);
+  await loadBanksData();
+  if (!state.bankAuth || state.bankAuth.connectionId !== connectionId) return;
+  const connection = (state.bankConnections || []).find((row) => row.id === connectionId);
+  if (connection && connection.status !== 'pending') {
+    stopBankPolling();
+    destroyBankVnc();
+    state.bankAuth = null;
+    renderBankAuthPanel();
+    if (state.route === 'banks') loadBanksPage().catch(() => {});
+    return;
+  }
+  if (restore) restore(state.bankAuth);
+  renderBankAuthPanel();
+}
+
+async function submitCAAuth(event) {
+  event.preventDefault();
+  const auth = state.bankAuth;
+  if (!auth) return;
+  const banks = auth.banks || [];
+  const idx = Number($('#caBank') && $('#caBank').value);
+  const bank = banks[idx];
+  if (!bank) { toast('Choose a regional bank', true); return; }
+  const button = event.submitter || $('#caAuthForm button[type="submit"]');
+  if (button) { button.disabled = true; button.textContent = 'Starting…'; }
+  try {
+    const data = await api('/api/banks/credit_agricole/auth/start', {
+      method: 'POST',
+      body: {
+        label: ($('#caLabel') && $('#caLabel').value.trim()) || '',
+        customer_id: ($('#caCustomer') && $('#caCustomer').value.trim()) || '',
+        structure_id: bank.structure_id,
+      },
+    });
+    state.bankAuth = {
+      provider: 'credit_agricole',
+      connectionId: data.connection && data.connection.id,
+      processId: data.process_id,
+      keypad: data.keypad || { keys: [], columns: 4 },
+      positions: [],
+      stage: 'keypad',
+    };
+    renderBankAuthPanel();
+    await loadBanksData();
+    const firstKey = $('#bankAuthPanel .keypad-key');
+    if (firstKey) firstKey.focus();
+  } catch (err) {
+    toast(err.message, true);
+    renderBankAuthPanel();
+  }
+}
+
+async function submitCAKeypad() {
+  const auth = state.bankAuth;
+  if (!auth || !auth.connectionId) return;
+  if ((auth.positions || []).length !== 6) { toast('Enter six keypad digits', true); return; }
+  try {
+    const data = await api(`/api/banks/${auth.connectionId}/auth/keypad`, {
+      method: 'POST', body: { positions: auth.positions },
+    });
+    handleCAStage(data.status || 'PENDING');
+  } catch (err) {
+    await handleBankAuthFailure(auth.connectionId, err);
+  }
+}
+
+function handleCAStage(status) {
+  const auth = state.bankAuth;
+  if (!auth) return;
+  const next = String(status || '').toUpperCase();
+  auth.status = next;
+  if (next === 'CODE_REQUIRED') {
+    auth.stage = 'code';
+    renderBankAuthPanel();
+    const input = $('#caCode');
+    if (input) input.focus();
+  } else if (next === 'APPROVAL_PENDING') {
+    auth.stage = 'approval';
+    renderBankAuthPanel();
+  } else if (next === 'AUTHENTICATED') {
+    auth.stage = 'finishing';
+    renderBankAuthPanel();
+    completeCAAuth('');
+  } else {
+    auth.stage = 'approval';
+    renderBankAuthPanel();
+  }
+}
+
+async function completeCAAuth(code) {
+  const auth = state.bankAuth;
+  if (!auth || !auth.connectionId) return;
+  const body = code ? { code } : {};
+  try {
+    const data = await api(`/api/banks/${auth.connectionId}/auth/complete`, { method: 'POST', body });
+    if (data.completed) {
+      finishBankAuth(data.connection, data.sync);
+    } else if (data.status) {
+      handleCAStage(data.status);
+    }
+  } catch (err) {
+    await handleBankAuthFailure(auth.connectionId, err, (current) => {
+      if (current.stage === 'finishing') current.stage = 'code';
+    });
+  }
+}
+
+async function submitCACode(event) {
+  event.preventDefault();
+  const code = ($('#caCode') && $('#caCode').value.trim()) || '';
+  if (!code) { toast('Enter the code from your bank', true); return; }
+  if (state.bankAuth) { state.bankAuth.stage = 'finishing'; renderBankAuthPanel(); }
+  await completeCAAuth(code);
+}
+
+async function submitTRAuth(event) {
+  event.preventDefault();
+  const button = event.submitter || $('#trAuthForm button[type="submit"]');
+  if (button) { button.disabled = true; button.textContent = 'Starting…'; }
+  try {
+    const data = await api('/api/banks/trade_republic/auth/start', {
+      method: 'POST',
+      body: {
+        label: ($('#trLabel') && $('#trLabel').value.trim()) || '',
+        phone_number: ($('#trPhone') && $('#trPhone').value.trim()) || '',
+        pin: ($('#trPin') && $('#trPin').value) || '',
+      },
+    });
+    const flow = data.flow || 'confirmInApp';
+    state.bankAuth = {
+      provider: 'trade_republic',
+      connectionId: data.connection && data.connection.id,
+      processId: data.process_id,
+      flow,
+      countdown: data.countdown_in_seconds,
+      stage: flow === 'confirmInApp' ? 'tr_approval' : 'tr_code',
+    };
+    renderBankAuthPanel();
+    await loadBanksData();
+    const input = $('#trCode');
+    if (input) input.focus();
+  } catch (err) {
+    toast(err.message, true);
+    renderBankAuthPanel();
+  }
+}
+
+async function completeTRAuth(tan) {
+  const auth = state.bankAuth;
+  if (!auth || !auth.connectionId) return;
+  const body = tan ? { tan } : {};
+  try {
+    const data = await api(`/api/banks/${auth.connectionId}/auth/complete`, { method: 'POST', body });
+    if (data.completed) {
+      finishBankAuth(data.connection, data.sync);
+    } else if (data.status) {
+      if (state.bankAuth) {
+        state.bankAuth.stage = ['otp', 'authenticator'].includes(auth.flow) ? 'tr_code' : 'tr_approval';
+        renderBankAuthPanel();
+      }
+    }
+  } catch (err) {
+    await handleBankAuthFailure(auth.connectionId, err, (current) => {
+      if (current.stage === 'finishing') {
+        current.stage = ['otp', 'authenticator'].includes(current.flow) ? 'tr_code' : 'tr_approval';
+      }
+    });
+  }
+}
+
+async function submitTRCode(event) {
+  event.preventDefault();
+  const code = ($('#trCode') && $('#trCode').value.trim()) || '';
+  if (!code) { toast('Enter the Trade Republic code', true); return; }
+  if (state.bankAuth) { state.bankAuth.stage = 'finishing'; renderBankAuthPanel(); }
+  await completeTRAuth(code);
+}
+
+async function submitRevolutAuth(event) {
+  event.preventDefault();
+  const button = event.submitter || $('#revolutAuthForm button[type="submit"]');
+  if (button) { button.disabled = true; button.textContent = 'Starting remote browser…'; }
+  try {
+    const data = await api('/api/banks/revolut/auth/start', {
+      method: 'POST',
+      body: { label: ($('#revolutLabel') && $('#revolutLabel').value.trim()) || '' },
+    });
+    state.bankAuth = {
+      provider: 'revolut',
+      connectionId: data.connection && data.connection.id,
+      processId: data.process_id,
+      remoteStatus: data.remote_status || 'WAITING_LOGIN',
+      stage: 'remote',
+    };
+    renderBankAuthPanel();
+    await loadBanksData();
+    startBankPolling(data.connection && data.connection.id);
+  } catch (err) {
+    toast(err.message, true);
+    renderBankAuthPanel();
+  }
+}
+
+function finishBankAuth(connection, sync) {
+  stopBankPolling();
+  destroyBankVnc();
+  state.bankAuth = null;
+  renderBankAuthPanel();
+  loadBanksData();
+  refreshState().catch(() => {});
+  if (state.route === 'banks') loadBanksPage().catch(() => {});
+  const providerName = connection && connection.provider_name ? `${connection.provider_name} connected` : 'Bank connected';
+  toast(sync ? `${providerName} · ${bankSyncMessage(sync)}` : providerName);
+  if (sync && sync.warnings && sync.warnings.length) toast(sync.warnings[0], true);
+}
+
+function startBankPolling(connectionId) {
+  stopBankPolling();
+  if (!connectionId) return;
+  const tick = async () => {
+    if (!state.bankAuth || state.bankAuth.connectionId !== connectionId || state.bankAuth.stage !== 'remote') return;
+    try {
+      const data = await api(`/api/banks/${connectionId}/poll`, { method: 'POST', body: {} });
+      if (!state.bankAuth || state.bankAuth.connectionId !== connectionId) return;
+      if (data.completed) {
+        finishBankAuth(data.connection, data.sync);
+        return;
+      }
+      if (data.error || (data.connection && ['error', 'expired'].includes(data.connection.status))) {
+        const message = data.error || data.connection.last_error || 'Revolut login failed.';
+        stopBankPolling();
+        destroyBankVnc();
+        state.bankAuth.stage = 'form';
+        state.bankAuth.error = message;
+        renderBankAuthPanel();
+        toast(message, true);
+        await loadBanksData();
+        return;
+      }
+      state.bankAuth.remoteStatus = data.remote_status || state.bankAuth.remoteStatus;
+      const statusNode = $('#revolutRemoteStatus');
+      if (statusNode) statusNode.textContent = String(state.bankAuth.remoteStatus || 'WAITING_LOGIN').replace(/_/g, ' ').toLowerCase();
+    } catch (err) {
+      const statusNode = $('#revolutRemoteStatus');
+      if (statusNode) statusNode.textContent = err.message;
+    }
+  };
+  state.bankPolling = setInterval(tick, 2500);
+  setTimeout(tick, 1500);
+}
+
+function stopBankPolling() {
+  if (state.bankPolling) {
+    clearInterval(state.bankPolling);
+    state.bankPolling = null;
+  }
+}
+
+function destroyBankVnc() {
+  if (state.bankVnc) {
+    try { state.bankVnc.close(); } catch (_) { /* noop */ }
+    state.bankVnc = null;
+  }
+}
+
+function mountRevolutVnc(processId) {
+  const canvas = $('#revolutVncCanvas');
+  if (!canvas || typeof WebSocket === 'undefined') return;
+  destroyBankVnc();
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = `${proto}//${location.host}/api/banks/revolut/remote/view/${encodeURIComponent(processId)}`;
+  const hint = $('#revolutVncHint');
+  const vnc = new MiniVnc(canvas, url, (message) => {
+    if (hint) {
+      hint.textContent = message;
+      hint.hidden = !message;
+    }
+  });
+  state.bankVnc = vnc;
+  vnc.connect();
+}
+
+class MiniVnc {
+  constructor(canvas, url, onStatus) {
+    this.canvas = canvas;
+    this.url = url;
+    this.onStatus = onStatus;
+    this.ws = null;
+    this.buf = new Uint8Array(0);
+    this.state = 'version';
+    this.version = '3.8';
+    this.width = 0;
+    this.height = 0;
+    this.bpp = 4;
+    this.pf = null;
+    this.pointerMask = 0;
+    this.ctx = canvas.getContext('2d');
+    this.handlers = [];
+  }
+
+  connect() {
+    this.onStatus && this.onStatus('Connecting to remote browser…');
+    const ws = new WebSocket(this.url, ['binary']);
+    this.ws = ws;
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => this.onStatus && this.onStatus('Starting remote session…');
+    ws.onmessage = (event) => {
+      this.append(new Uint8Array(event.data));
+      this.process();
+    };
+    ws.onerror = () => this.onStatus && this.onStatus('Remote browser connection error.');
+    ws.onclose = () => this.onStatus && this.onStatus('Remote browser disconnected.');
+    this.bindInput();
+  }
+
+  close() {
+    if (this.ws) {
+      try { this.ws.close(); } catch (_) { /* noop */ }
+      this.ws = null;
+    }
+    for (const [target, type, fn] of this.handlers) {
+      target.removeEventListener(type, fn);
+    }
+    this.handlers = [];
+  }
+
+  on(target, type, fn, options) {
+    target.addEventListener(type, fn, options);
+    this.handlers.push([target, type, fn]);
+  }
+
+  sendBytes(bytes) {
+    if (this.ws && this.ws.readyState === 1) this.ws.send(bytes);
+  }
+
+  append(chunk) {
+    if (!chunk.length) return;
+    const next = new Uint8Array(this.buf.length + chunk.length);
+    next.set(this.buf, 0);
+    next.set(chunk, this.buf.length);
+    this.buf = next;
+  }
+
+  consume(n) {
+    this.buf = this.buf.slice(n);
+  }
+
+  readText(bytes) {
+    return new TextDecoder().decode(bytes);
+  }
+
+  readU16(offset) { return (this.buf[offset] << 8) | this.buf[offset + 1]; }
+  readU32(offset) {
+    return ((this.buf[offset] << 24) >>> 0) + (this.buf[offset + 1] << 16) +
+      (this.buf[offset + 2] << 8) + this.buf[offset + 3];
+  }
+  readI32(offset) { const value = this.readU32(offset); return value > 0x7fffffff ? value - 0x100000000 : value; }
+
+  process() {
+    let guard = 0;
+    while (guard++ < 256) {
+      if (this.state === 'version') {
+        if (this.buf.length < 12) return;
+        const serverVersion = this.readText(this.buf.slice(0, 12));
+        if (!serverVersion.startsWith('RFB ')) { this.fail('Invalid remote display handshake.'); return; }
+        const parts = serverVersion.trim().split(/\s+/)[1].split('.');
+        const major = Number(parts[0]);
+        const minor = Number(parts[1]);
+        this.version = major > 3 || (major === 3 && minor >= 8) ? '3.8' : (major === 3 && minor === 7 ? '3.7' : '3.3');
+        this.sendText(this.version === '3.3' ? 'RFB 003.003\n' : 'RFB 003.008\n');
+        this.consume(12);
+        this.state = 'security';
+      } else if (this.state === 'security') {
+        if (this.version === '3.3') {
+          if (this.buf.length < 4) return;
+          const type = this.readU32(0);
+          this.consume(4);
+          if (type !== 1) { this.fail('Remote display requires a password.'); return; }
+          this.sendBytes(new Uint8Array([1]));
+          this.state = 'server-init';
+        } else {
+          if (this.buf.length < 1) return;
+          const count = this.buf[0];
+          if (count === 0) {
+            if (this.buf.length < 5) return;
+            const len = this.readU32(1);
+            if (this.buf.length < 5 + len) return;
+            this.fail(this.readText(this.buf.slice(5, 5 + len)));
+            return;
+          }
+          if (this.buf.length < 1 + count) return;
+          const types = Array.from(this.buf.slice(1, 1 + count));
+          if (!types.includes(1)) { this.fail('Remote display security type is unsupported.'); return; }
+          this.sendBytes(new Uint8Array([1]));
+          this.consume(1 + count);
+          this.state = 'security-result';
+        }
+      } else if (this.state === 'security-result') {
+        if (this.buf.length < 4) return;
+        const result = this.readU32(0);
+        this.consume(4);
+        if (result !== 0) { this.fail('Remote display authentication failed.'); return; }
+        this.sendBytes(new Uint8Array([1]));
+        this.state = 'server-init';
+      } else if (this.state === 'server-init') {
+        if (this.buf.length < 24) return;
+        this.width = this.readU16(0);
+        this.height = this.readU16(2);
+        this.bpp = this.buf[4];
+        const depth = this.buf[5];
+        const bigEndian = this.buf[6] !== 0;
+        const trueColor = this.buf[7] !== 0;
+        const redMax = this.readU16(8);
+        const greenMax = this.readU16(10);
+        const blueMax = this.readU16(12);
+        const redShift = this.buf[14];
+        const greenShift = this.buf[15];
+        const blueShift = this.buf[16];
+        const nameLen = this.readU32(20);
+        if (this.buf.length < 24 + nameLen) return;
+        if (!trueColor || this.bpp !== 4) { this.fail('Unsupported remote display pixel format.'); return; }
+        this.pf = { depth, bigEndian, redMax, greenMax, blueMax, redShift, greenShift, blueShift };
+        this.consume(24 + nameLen);
+        this.canvas.width = this.width;
+        this.canvas.height = this.height;
+        const encMsg = new Uint8Array(12);
+        const ev = new DataView(encMsg.buffer);
+        encMsg[0] = 2;
+        ev.setUint16(2, 1);
+        ev.setInt32(4, 0); // raw encoding
+        this.sendBytes(encMsg);
+        this.requestUpdate(false);
+        this.state = 'normal';
+      } else if (this.state === 'normal') {
+        if (!this.buf.length) return;
+        const type = this.buf[0];
+        if (type === 0) {
+          if (this.buf.length < 4) return;
+          const rects = this.readU16(2);
+          let offset = 4;
+          for (let i = 0; i < rects; i += 1) {
+            if (this.buf.length < offset + 12) return;
+            const x = this.readU16(offset);
+            const y = this.readU16(offset + 2);
+            const w = this.readU16(offset + 4);
+            const h = this.readU16(offset + 6);
+            const encoding = this.readI32(offset + 8);
+            offset += 12;
+            if (encoding === 0) {
+              const bytes = w * h * this.bpp;
+              if (this.buf.length < offset + bytes) return;
+              this.drawRaw(x, y, w, h, offset);
+              offset += bytes;
+            } else if (encoding === -223) {
+              if (this.buf.length < offset + 4) return;
+              this.width = w;
+              this.height = h;
+              this.canvas.width = w;
+              this.canvas.height = h;
+              offset += 4;
+            } else {
+              this.fail(`Unsupported remote frame encoding ${encoding}.`);
+              return;
+            }
+          }
+          this.consume(offset);
+          this.requestUpdate(true);
+          if (this.onStatus) this.onStatus('');
+        } else if (type === 1) {
+          if (this.buf.length < 6) return;
+          const count = this.readU16(4);
+          if (this.buf.length < 6 + count * 6) return;
+          this.consume(6 + count * 6);
+        } else if (type === 2) {
+          this.consume(1);
+        } else if (type === 3) {
+          if (this.buf.length < 8) return;
+          const len = this.readU32(4);
+          if (this.buf.length < 8 + len) return;
+          this.consume(8 + len);
+        } else {
+          this.fail('Unexpected remote display message.');
+          return;
+        }
+      }
+    }
+  }
+
+  sendText(text) {
+    this.sendBytes(new TextEncoder().encode(text));
+  }
+
+  requestUpdate(incremental) {
+    const msg = new Uint8Array(10);
+    const view = new DataView(msg.buffer);
+    msg[0] = 3; // FramebufferUpdateRequest
+    msg[1] = incremental ? 1 : 0;
+    view.setUint16(2, 0);
+    view.setUint16(4, 0);
+    view.setUint16(6, this.width);
+    view.setUint16(8, this.height);
+    this.sendBytes(msg);
+  }
+
+  drawRaw(x, y, w, h, offset) {
+    if (!w || !h || !this.pf) return;
+    const image = this.ctx.createImageData(w, h);
+    const out = image.data;
+    const pf = this.pf;
+    const view = new DataView(this.buf.buffer, this.buf.byteOffset + offset, w * h * 4);
+    for (let i = 0; i < w * h; i += 1) {
+      const pixel = view.getUint32(i * 4, !pf.bigEndian);
+      let r = (pixel >>> pf.redShift) & pf.redMax;
+      let g = (pixel >>> pf.greenShift) & pf.greenMax;
+      let b = (pixel >>> pf.blueShift) & pf.blueMax;
+      if (pf.redMax !== 255) r = Math.round(r * 255 / pf.redMax);
+      if (pf.greenMax !== 255) g = Math.round(g * 255 / pf.greenMax);
+      if (pf.blueMax !== 255) b = Math.round(b * 255 / pf.blueMax);
+      const at = i * 4;
+      out[at] = r;
+      out[at + 1] = g;
+      out[at + 2] = b;
+      out[at + 3] = 255;
+    }
+    this.ctx.putImageData(image, x, y);
+  }
+
+  fail(message) {
+    if (this.onStatus) this.onStatus(message || 'Remote browser error.');
+    this.close();
+  }
+
+  remotePoint(event) {
+    const rect = this.canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height || !this.width || !this.height) return null;
+    const x = Math.max(0, Math.min(this.width - 1, Math.round((event.clientX - rect.left) * this.width / rect.width)));
+    const y = Math.max(0, Math.min(this.height - 1, Math.round((event.clientY - rect.top) * this.height / rect.height)));
+    return { x, y };
+  }
+
+  sendPointer(mask, point) {
+    if (!this.width || !this.height) return;
+    const msg = new Uint8Array(6);
+    const view = new DataView(msg.buffer);
+    msg[0] = 5;
+    msg[1] = mask;
+    view.setUint16(2, point.x);
+    view.setUint16(4, point.y);
+    this.sendBytes(msg);
+  }
+
+  sendKey(down, keysym) {
+    if (!keysym) return;
+    const msg = new Uint8Array(8);
+    const view = new DataView(msg.buffer);
+    msg[0] = 4;
+    msg[1] = down ? 1 : 0;
+    view.setUint32(4, keysym);
+    this.sendBytes(msg);
+  }
+
+  keysym(event) {
+    const special = {
+      Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b, Delete: 0xffff,
+      Insert: 0xff63, Home: 0xff50, End: 0xff57, PageUp: 0xff55, PageDown: 0xff56,
+      ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54,
+      Control: 0xffe3, Shift: 0xffe1, Alt: 0xffe9, Meta: 0xffe7, CapsLock: 0xffe5,
+    };
+    if (special[event.key]) return special[event.key];
+    if (event.key && event.key.length === 1) return event.key.codePointAt(0);
+    return 0;
+  }
+
+  bindInput() {
+    const canvas = this.canvas;
+    this.on(canvas, 'contextmenu', (event) => event.preventDefault());
+    this.on(canvas, 'pointerdown', (event) => {
+      const point = this.remotePoint(event);
+      if (!point) return;
+      canvas.focus();
+      try { canvas.setPointerCapture(event.pointerId); } catch (_) { /* noop */ }
+      this.pointerMask = event.button === 1 ? 2 : event.button === 2 ? 4 : 1;
+      this.sendPointer(this.pointerMask, point);
+      event.preventDefault();
+    });
+    this.on(canvas, 'pointermove', (event) => {
+      const point = this.remotePoint(event);
+      if (point) this.sendPointer(this.pointerMask, point);
+    });
+    const release = (event) => {
+      const point = this.remotePoint(event);
+      if (this.pointerMask && point) this.sendPointer(0, point);
+      this.pointerMask = 0;
+    };
+    this.on(canvas, 'pointerup', release);
+    this.on(canvas, 'pointercancel', release);
+    this.on(canvas, 'wheel', (event) => {
+      const point = this.remotePoint(event);
+      if (!point) return;
+      event.preventDefault();
+      const wheel = event.deltaY > 0 ? 16 : 8;
+      this.sendPointer(this.pointerMask | wheel, point);
+      this.sendPointer(this.pointerMask, point);
+    }, { passive: false });
+    this.on(canvas, 'keydown', (event) => {
+      const keysym = this.keysym(event);
+      if (!keysym) return;
+      event.preventDefault();
+      this.sendKey(true, keysym);
+    });
+    this.on(canvas, 'keyup', (event) => {
+      const keysym = this.keysym(event);
+      if (!keysym) return;
+      event.preventDefault();
+      this.sendKey(false, keysym);
+    });
+  }
+}
+
+async function loadBanksPage() {
+  try {
+    const data = await api('/api/banks/summary');
+    renderBanksHero(data);
+    renderBankSummaryCards(data);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function bankStatCells(stats) {
+  const s = stats || {};
+  return [
+    ['Cash', money(s.cash)],
+    ['CTO', money(s.cto)],
+    ['PEA', money(s.pea)],
+    ['BTC', money(s.btc)],
+  ].map(([label, value]) => `<div class="hero-stat"><span>${label}</span><strong>${value}</strong></div>`).join('');
+}
+
+function renderBanksHero(data) {
+  const hero = $('#banksHero');
+  if (!hero) return;
+  const totals = data.all_totals || {};
+  const connections = data.connections || [];
+  hero.innerHTML = `
+    <div>
+      <div class="hero-totals">
+        <div class="hero-total">
+          <div class="hero-label">Cash balance</div>
+          <div class="hero-value">${money(totals.cash)}</div>
+        </div>
+      </div>
+      <div class="hero-delta"><span class="sub">Connected banks plus CSV &amp; manual accounts · ${connections.length} bank connection${connections.length === 1 ? '' : 's'} · Total ${money(totals.total)}</span></div>
+    </div>
+    <div class="hero-side">
+      <div class="hero-stat"><span>Total</span><strong>${money(totals.total)}</strong><small>All connected accounts</small></div>
+      <div class="hero-stat"><span>CTO</span><strong>${money(totals.cto)}</strong><small>Cumulative CTO</small></div>
+      <div class="hero-stat"><span>Cash</span><strong>${money(totals.cash)}</strong><small>Dedicated cash</small></div>
+      <div class="hero-stat"><span>BTC</span><strong>${money(totals.btc)}</strong><small>Cumulative BTC</small></div>
+    </div>`;
+}
+
+function renderBankSummaryCards(data) {
+  const container = $('#bankCards');
+  const localCard = $('#localBankCard');
+  if (!container) return;
+  const connections = data.connections || [];
+  if (!connections.length) {
+    container.innerHTML = '<div class="placeholder">No banks connected yet. Open Import to link Crédit Agricole, Revolut or Trade Republic.</div>';
+  } else {
+    container.innerHTML = connections.map((conn) => {
+      const stats = conn.stats || {};
+      const accounts = conn.accounts || [];
+      const accountsText = accounts.length
+        ? accounts.map((a) => `<span>${esc(a.name)} · ${money(a.balance_eur)}${a.currency && a.currency !== 'EUR' ? ' (' + esc(a.currency) + ')' : ''}</span>`).join('')
+        : `<span>${conn.transaction_count || 0} attributed transaction${conn.transaction_count === 1 ? '' : 's'}</span>`;
+      const actions = [];
+      if (conn.can_sync) actions.push(`<button class="btn ghost small" type="button" data-bank-action="sync" data-id="${conn.id}">Sync</button>`);
+      if (conn.status === 'pending') actions.push(`<button class="btn ghost small" type="button" data-bank-action="cancel" data-id="${conn.id}">Cancel</button>`);
+      else actions.push(`<button class="btn danger small" type="button" data-bank-action="disconnect" data-id="${conn.id}">Disconnect</button>`);
+      return `<div class="bank-summary-item">
+        <section class="bucket-hero bank-hero">
+          <div class="bucket-hero-main">
+            <div class="bucket-hero-title">
+              <span class="bucket-hero-icon">${esc(BANK_PROVIDER_ICONS[conn.provider] || '?')}</span>
+              <div>
+                <span class="hero-label">${esc(conn.provider_name)}</span>
+                <small class="bank-hero-label">${esc(conn.label)}</small>
+              </div>
+            </div>
+            <div class="bucket-hero-value">${money(stats.total)}</div>
+          </div>
+          <div class="hero-side bucket-hero-stats">${bankStatCells(stats)}</div>
+        </section>
+        <div class="bank-summary-meta">
+          <div class="bank-summary-status">${bankStatusBadge(conn.status, conn.auth_status)}<span>${conn.last_sync_at ? 'Synced ' + esc(timeAgo(conn.last_sync_at)) : 'Never synced'}</span>${conn.last_error ? `<span class="neg">${esc(conn.last_error)}</span>` : ''}</div>
+          <div class="bank-account-chips">${accountsText}</div>
+          <div class="row-actions">${actions.join('')}</div>
+        </div>
+      </div>`;
+    }).join('');
+  }
+  if (!localCard) return;
+  const local = data.local || {};
+  if (!local.transaction_count) {
+    localCard.hidden = true;
+    localCard.innerHTML = '';
+    return;
+  }
+  localCard.hidden = false;
+  const stats = local.stats || {};
+  localCard.innerHTML = `<div class="card-head"><div><h2>${esc(local.label || 'CSV imports & manual entries')}</h2><p class="muted">${local.transaction_count} transaction${local.transaction_count === 1 ? '' : 's'} not attributed to a connected bank.</p></div></div>
+    <div class="local-bank-stats">${bankStatCells(stats)}</div>`;
+}
+
+async function syncBankConnection(connectionId, button) {
+  if (button) { button.disabled = true; button.textContent = 'Syncing…'; }
+  try {
+    const data = await api(`/api/banks/${connectionId}/sync`, { method: 'POST', body: {} });
+    toast(`Sync complete · ${bankSyncMessage(data.sync)}`);
+    if (data.refreshing && data.refreshing.running) startPolling();
+    await loadBanksData();
+    await refreshState().catch(() => {});
+    if (state.route === 'banks') await loadBanksPage();
+  } catch (err) {
+    toast(err.message, true);
+    await loadBanksData();
+    if (state.route === 'banks') loadBanksPage().catch(() => {});
+    if (button) { button.disabled = false; button.textContent = 'Sync'; }
+  }
+}
+
+async function cancelBankConnection(connectionId, button) {
+  if (button) button.disabled = true;
+  try {
+    await api(`/api/banks/${connectionId}/cancel`, { method: 'POST', body: {} });
+    if (state.bankAuth && state.bankAuth.connectionId === connectionId) {
+      stopBankPolling();
+      destroyBankVnc();
+      state.bankAuth = null;
+      renderBankAuthPanel();
+    }
+    toast('Connection cancelled');
+    await loadBanksData();
+    if (state.route === 'banks') await loadBanksPage();
+  } catch (err) {
+    toast(err.message, true);
+    if (button) button.disabled = false;
+  }
+}
+
+async function disconnectBankConnection(connectionId, button) {
+  if (!window.confirm('Disconnect this bank? Its imported transactions and balances will be removed. This cannot be undone.')) return;
+  if (button) button.disabled = true;
+  try {
+    await api(`/api/banks/${connectionId}/disconnect`, { method: 'POST', body: {} });
+    toast('Bank disconnected');
+    await loadBanksData();
+    await refreshState().catch(() => {});
+    if (state.route === 'banks') await loadBanksPage();
+  } catch (err) {
+    toast(err.message, true);
+    if (button) button.disabled = false;
+  }
+}
+
+async function handleBankActionClick(event) {
+  const trigger = event.target.closest('[data-bank-action]');
+  if (!trigger) return;
+  const action = trigger.dataset.bankAction;
+  if (action === 'open') {
+    openBankAuthPanel(trigger.dataset.provider);
+  } else if (action === 'close-panel') {
+    stopBankPolling();
+    destroyBankVnc();
+    state.bankAuth = null;
+    renderBankAuthPanel();
+  } else if (action === 'reload-ca-banks') {
+    loadCreditAgricoleBanks();
+  } else if (action === 'keypad-key') {
+    if (!state.bankAuth) return;
+    const pos = Number(trigger.dataset.pos);
+    const positions = state.bankAuth.positions || [];
+    if (positions.length >= 6) return;
+    positions.push(pos);
+    state.bankAuth.positions = positions;
+    renderBankAuthPanel();
+  } else if (action === 'keypad-back') {
+    if (!state.bankAuth) return;
+    (state.bankAuth.positions || []).pop();
+    renderBankAuthPanel();
+  } else if (action === 'keypad-clear') {
+    if (!state.bankAuth) return;
+    state.bankAuth.positions = [];
+    renderBankAuthPanel();
+  } else if (action === 'keypad-submit') {
+    submitCAKeypad();
+  } else if (action === 'ca-continue') {
+    if (state.bankAuth) { state.bankAuth.stage = 'finishing'; renderBankAuthPanel(); }
+    completeCAAuth('');
+  } else if (action === 'tr-continue') {
+    if (state.bankAuth) { state.bankAuth.stage = 'finishing'; renderBankAuthPanel(); }
+    completeTRAuth('');
+  } else if (action === 'revolut-cancel') {
+    if (state.bankAuth && state.bankAuth.connectionId) {
+      cancelBankConnection(state.bankAuth.connectionId, trigger);
+    }
+  } else if (action === 'sync') {
+    syncBankConnection(Number(trigger.dataset.id), trigger);
+  } else if (action === 'disconnect') {
+    disconnectBankConnection(Number(trigger.dataset.id), trigger);
+  } else if (action === 'cancel') {
+    cancelBankConnection(Number(trigger.dataset.id), trigger);
+  }
+}
+
+async function handleBankAuthSubmit(event) {
+  if (event.target.id === 'caAuthForm') await submitCAAuth(event);
+  else if (event.target.id === 'caCodeForm') await submitCACode(event);
+  else if (event.target.id === 'trAuthForm') await submitTRAuth(event);
+  else if (event.target.id === 'trCodeForm') await submitTRCode(event);
+  else if (event.target.id === 'revolutAuthForm') await submitRevolutAuth(event);
+}
+
+// ---------------------------------------------------------------------------
 // Import
 // ---------------------------------------------------------------------------
 
@@ -2414,6 +3491,13 @@ function bindEvents() {
 
   // Manual transaction
   $('#manualTxForm').addEventListener('submit', addManualTransaction);
+
+  // Bank connections
+  $('#bankProviders').addEventListener('click', handleBankActionClick);
+  $('#bankConnectList').addEventListener('click', handleBankActionClick);
+  $('#bankAuthPanel').addEventListener('click', handleBankActionClick);
+  $('#bankAuthPanel').addEventListener('submit', handleBankAuthSubmit);
+  $('#view-banks').addEventListener('click', handleBankActionClick);
 
   // Compare
   $('#compareForm').addEventListener('submit', (event) => {

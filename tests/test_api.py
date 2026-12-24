@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover
     from support import TempDbTestCase, reset_caches
 
 import app as app_module
-from portfolio import analytics, auth, db, importer, market
+from portfolio import analytics, auth, connectors, db, importer, market
 
 
 TODAY = date.today()
@@ -874,6 +874,97 @@ class ApiTest(TempDbTestCase):
         status, data, _ = self.call("POST", "/api/instruments/MISSING", {"yahoo_symbol": "AAPL"})
         self.assertEqual(status, 400)
         self.assertIn("Unknown instrument", data["error"])
+
+    def test_bank_connector_api_routes_and_summary(self) -> None:
+        status, payload, _ = self.call("GET", "/api/banks", authenticated=False)
+        self.assertEqual(status, 401)
+        self.assertIn("error", payload)
+
+        status, data, _ = self.call("GET", "/api/banks")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [provider["id"] for provider in data["providers"]],
+            ["credit_agricole", "revolut", "trade_republic"],
+        )
+
+        def sidecar(provider, method, path, payload=None, **kwargs):
+            self.assertEqual(provider, "credit_agricole")
+            if path == "/banks":
+                return [{"identifier": "12345678", "structureId": "ca-nord", "name": "CA Nord"}]
+            if path == "/initiate":
+                return {
+                    "processId": "api-process",
+                    "keypad": {"keys": list("1234567890"), "columns": 4},
+                }
+            if path == "/keypad":
+                self.assertEqual(payload["positions"], [0, 1, 2, 3, 4, 5])
+                return {"processId": "api-process", "status": "AUTHENTICATED"}
+            if path == "/complete":
+                return {"sessionState": "api-session"}
+            if path == "/accounts":
+                self.assertEqual(payload, {"sessionState": "api-session"})
+                return {
+                    "accounts": [
+                        {"externalId": "ca-1", "name": "Current", "kind": "CURRENT_ACCOUNT",
+                         "balance": "2500", "currency": "EUR"},
+                        {"externalId": "ca-2", "name": "PEA", "kind": "PEA",
+                         "balance": "7000", "currency": "EUR"},
+                    ],
+                    "listingComplete": True,
+                    "completeFamilies": ["COMPTES", "PLACEMENTS"],
+                }
+            raise AssertionError(f"unexpected {method} {path}")
+
+        with mock.patch.object(connectors, "_request", side_effect=sidecar):
+            status, data, _ = self.call("GET", "/api/banks/credit-agricole/banks")
+            self.assertEqual(status, 200)
+            self.assertEqual(data["banks"][0]["name"], "CA Nord")
+
+            status, error, _ = self.call("POST", "/api/banks/credit-agricole/auth/start", {
+                "customer_id": "abc", "structure_id": "ca-nord",
+            })
+            self.assertEqual(status, 400)
+            self.assertIn("6 to 16 digits", error["error"])
+
+            status, started, _ = self.call("POST", "/api/banks/credit-agricole/auth/start", {
+                "label": "API CA", "customer_id": "12345678", "structure_id": "ca-nord",
+            })
+            self.assertEqual(status, 200, started)
+            connection_id = started["connection"]["id"]
+            self.assertEqual(started["keypad"]["columns"], 4)
+
+            status, keypad, _ = self.call(
+                "POST", f"/api/banks/{connection_id}/auth/keypad",
+                {"positions": [0, 1, 2, 3, 4, 5]},
+            )
+            self.assertEqual(status, 200, keypad)
+            self.assertEqual(keypad["status"], "AUTHENTICATED")
+
+            status, done, _ = self.call(
+                "POST", f"/api/banks/{connection_id}/auth/complete", {},
+            )
+            self.assertEqual(status, 200, done)
+            self.assertTrue(done["completed"])
+            self.assertEqual(done["sync"]["accounts_count"], 2)
+
+        status, summary, _ = self.call("GET", "/api/banks/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(summary["connections"]), 1)
+        stats = summary["connections"][0]["stats"]
+        self.assertAlmostEqual(stats["cash"], 2500.0)
+        self.assertAlmostEqual(stats["pea"], 7000.0)
+        self.assertAlmostEqual(stats["total"], 9500.0)
+        self.assertNotIn("sessionState", json.dumps(summary))
+
+        status, overview, _ = self.call("GET", "/api/summary")
+        self.assertEqual(status, 200)
+        self.assertFalse(overview["empty"])
+        self.assertAlmostEqual(overview["accounts"]["cash"], 2500.0)
+        self.assertAlmostEqual(overview["accounts"]["total"], 9500.0)
+
+        status, error, _ = self.call("POST", "/api/banks/9999/sync", {})
+        self.assertEqual(status, 400)
+        self.assertIn("not found", error["error"].lower())
 
     def test_export_roundtrip_and_delete_data(self) -> None:
         self.import_sample()
