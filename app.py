@@ -22,6 +22,7 @@ import select
 import socket
 import ssl
 import sys
+import threading
 import traceback
 import urllib.parse
 from datetime import date, datetime, timedelta, timezone
@@ -175,7 +176,53 @@ def ensure_trade_fx(body: dict) -> None:
             db.upsert_fx(rates)
 
 
+class RequestTooLarge(ValueError):
+    pass
+
+
+class FolioServer(ThreadingHTTPServer):
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(32)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 class FolioHandler(BaseHTTPRequestHandler):
+    timeout = 15
+    import_slots = threading.BoundedSemaphore(1)
+    login_slots = threading.BoundedSemaphore(2)
+    portfolio_locks = tuple(threading.RLock() for _ in range(64))
+
+    def handle_one_request(self):
+        # Socket timeouts apply between reads. Also bound the entire input phase.
+        def end_input():
+            try:
+                self.connection.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
+
+        self.input_deadline = threading.Timer(120, end_input)
+        self.input_deadline.daemon = True
+        self.input_deadline.start()
+        try:
+            super().handle_one_request()
+        finally:
+            self.input_deadline.cancel()
     server_version = "Folio/1.0"
     protocol_version = "HTTP/1.1"
 
@@ -196,6 +243,8 @@ class FolioHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
@@ -272,14 +321,19 @@ class FolioHandler(BaseHTTPRequestHandler):
         if not user or not user.get("is_admin"):
             raise PermissionError("Administrator access required.")
 
-    def _read_json(self) -> dict:
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
-        if length > 150 * 1024 * 1024:
-            raise ValueError("Request body is too large (150 MB max).")
+    def _read_json(self, limit: int) -> dict:
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding") or len(lengths) > 1:
+            raise ValueError("Unsupported request framing.")
+        value = lengths[0] if lengths else "0"
+        if not value.isascii() or not value.isdecimal() or len(value) > 10:
+            raise ValueError("Invalid Content-Length.")
+        length = int(value)
+        if length > limit:
+            raise RequestTooLarge("Request body exceeds the limit for this route.")
         raw = self.rfile.read(length) if length else b""
+        if len(raw) != length:
+            raise ValueError("Incomplete request body.")
         if not raw:
             return {}
         try:
@@ -298,6 +352,7 @@ class FolioHandler(BaseHTTPRequestHandler):
     # -- GET ------------------------------------------------------------
 
     def do_GET(self) -> None:  # noqa: N802
+        self.input_deadline.cancel()
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
@@ -723,10 +778,21 @@ class FolioHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        self.close_connection = True  # Rejected or partial bodies must never become another request.
+        importing = False
         try:
-            body = self._read_json()
             if path in PUBLIC_API_POST:
-                self._api_auth_post(path, body)
+                body = self._read_json(8192)
+                self.input_deadline.cancel()
+                if path == "/api/auth/logout":
+                    self._api_auth_post(path, body)
+                elif not self.login_slots.acquire(blocking=False):
+                    self._error("Sign-in is busy. Retry shortly.", 429)
+                else:
+                    try:
+                        self._api_auth_post(path, body)
+                    finally:
+                        self.login_slots.release()
                 return
             user = auth.identify(self._cookie_token())
             if not user:
@@ -736,8 +802,28 @@ class FolioHandler(BaseHTTPRequestHandler):
                 self._json({"error": "Password change required."}, 403)
                 return
             self._current_user = user
-            with auth.user_context(user["id"]):
-                self._api_post(path, body)
+            limit = 1024 * 1024
+            if path in {"/api/import", "/api/import/preview"}:
+                importing = self.import_slots.acquire(blocking=False)
+                if not importing:
+                    self._error("Another import is running. Retry shortly.", 429)
+                    return
+                limit = 150 * 1024 * 1024
+            body = self._read_json(limit)
+            self.input_deadline.cancel()
+            lock_id = user["id"]
+            if path == "/api/users/delete" and user["is_admin"]:
+                lock_id = parse_user_id(body)
+            with self.portfolio_locks[lock_id % len(self.portfolio_locks)]:
+                if not auth.identify(self._cookie_token()):
+                    self._error("Authentication required.", 401)
+                    return
+                with auth.user_context(user["id"]):
+                    self._api_post(path, body)
+        except TimeoutError:
+            self._error("Request timed out.", 408)
+        except RequestTooLarge as exc:
+            self._error(str(exc), 413)
         except PermissionError as exc:
             self._error(str(exc), 403)
         except ValueError as exc:
@@ -749,6 +835,10 @@ class FolioHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             log.error("POST %s failed: %s\n%s", self.path, exc, traceback.format_exc())
             self._error(f"Internal error: {exc}", 500)
+
+        finally:
+            if importing:
+                self.import_slots.release()
 
     def _api_auth_post(self, path: str, body: dict) -> None:
         if path == "/api/auth/setup":
@@ -774,7 +864,7 @@ class FolioHandler(BaseHTTPRequestHandler):
             if not token:
                 self._json({
                     "error": "Invalid username or password. "
-                             "After 3 failed attempts an administrator must unlock the account.",
+                             f"After {auth.MAX_FAILURES} failed attempts an administrator must unlock the account.",
                 }, 401)
                 return
             user = auth.identify(token)
@@ -1230,8 +1320,12 @@ class FolioHandler(BaseHTTPRequestHandler):
 
 def run(host: str = "127.0.0.1", port: int = 8000) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    os.umask(0o077)
     db.init()
     auth.init()
+    for path in db.DB_PATH.with_name("users").glob("user-*.db"):
+        with db.using_path(path):
+            db.init()
     try:
         bootstrap_user = auth.bootstrap_admin_from_env()
     except ValueError as exc:
@@ -1249,7 +1343,9 @@ def run(host: str = "127.0.0.1", port: int = 8000) -> None:
             "Use the Account page or auth.reset_password to change passwords."
         )
     market.maybe_start_refresh()
-    server = ThreadingHTTPServer((host, port), FolioHandler)
+    server = FolioServer((host, port), FolioHandler)
+    stop_cleanup = threading.Event()
+    threading.Thread(target=connectors.retry_profile_deletions, args=(stop_cleanup,), daemon=True).start()
     server.daemon_threads = True
     url = f"http://{host}:{port}"
     print(f"\n  Folio is running at {url}\n  Press Ctrl+C to stop.\n")
@@ -1258,6 +1354,7 @@ def run(host: str = "127.0.0.1", port: int = 8000) -> None:
     except KeyboardInterrupt:
         print("\nStopping…")
     finally:
+        stop_cleanup.set()
         server.server_close()
 
 

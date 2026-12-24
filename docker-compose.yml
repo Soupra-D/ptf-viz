@@ -9,15 +9,59 @@ services:
       - "8000:8000"
     volumes:
       - portfolio_data:/app/data
+      - bank_secrets:/app/bank-secrets
     environment:
       - PYTHONUNBUFFERED=1
       # First-boot administrator; the password must be changed on first sign-in.
       - FOLIO_ADMIN_USERNAME=${FOLIO_ADMIN_USERNAME:-admin}
       - "FOLIO_ADMIN_PASSWORD=${FOLIO_ADMIN_PASSWORD:?Set FOLIO_ADMIN_PASSWORD in .env or the environment (minimum 12 characters)}"
+      # Shared secret between Folio and all bank sidecars.
+      - "APP_SIDECAR_API_KEY=${APP_SIDECAR_API_KEY:?Set APP_SIDECAR_API_KEY in .env or the environment (openssl rand -hex 32)}"
+      # Bank sidecars on the Compose network.
+      - FOLIO_CREDIT_AGRICOLE_URL=http://credit-agricole-auth:8001
+      - FOLIO_REVOLUT_URL=http://revolut-auth:8002
+      - FOLIO_TR_URL=http://tr-auth:8001
       # Enable when Folio is served over HTTPS (or X-Forwarded-Proto: https is set):
       # - FOLIO_COOKIE_SECURE=1
       # Optional session lifetime in seconds (300–7776000, default 7 days):
       # - FOLIO_SESSION_TTL=604800
+    depends_on:
+      - credit-agricole-auth
+      - revolut-auth
+      - tr-auth
+
+  credit-agricole-auth:
+    image: ghcr.io/cloeille/picsou-finance/credit-agricole-auth:${PICSOU_TAG:-latest}
+    container_name: folio-sidecar-credit-agricole
+    restart: unless-stopped
+    environment:
+      - "APP_SIDECAR_API_KEY=${APP_SIDECAR_API_KEY:?Set APP_SIDECAR_API_KEY in .env or the environment (openssl rand -hex 32)}"
+
+  revolut-auth:
+    image: ghcr.io/cloeille/picsou-finance/revolut-auth:${PICSOU_TAG:-latest}
+    container_name: folio-sidecar-revolut
+    restart: unless-stopped
+    init: true
+    shm_size: 512m
+    environment:
+      - "APP_SIDECAR_API_KEY=${APP_SIDECAR_API_KEY:?Set APP_SIDECAR_API_KEY in .env or the environment (openssl rand -hex 32)}"
+    volumes:
+      - revolut_profiles:/data/revolut-profiles
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  tr-auth:
+    image: ghcr.io/cloeille/picsou-finance/tr-auth:${PICSOU_TAG:-latest}
+    container_name: folio-sidecar-trade-republic
+    restart: unless-stopped
+    environment:
+      - "APP_SIDECAR_API_KEY=${APP_SIDECAR_API_KEY:?Set APP_SIDECAR_API_KEY in .env or the environment (openssl rand -hex 32)}"
 
 volumes:
   portfolio_data:
+  bank_secrets:
+  revolut_profiles:

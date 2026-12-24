@@ -24,7 +24,7 @@ from . import db
 USERNAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 MIN_PASSWORD = 12
 MAX_PASSWORD = 256
-MAX_FAILURES = 3
+MAX_FAILURES = 5
 DEFAULT_SESSION_TTL = 7 * 24 * 3600
 COMPARE_ACCESS_TTL = 15 * 60
 PLACEHOLDER_ADMIN_PASSWORDS = {
@@ -45,8 +45,7 @@ def accounts_path() -> Path:
 
 @contextmanager
 def store() -> Iterator[sqlite3.Connection]:
-    path = accounts_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = db.private_database(accounts_path())
     with closing(sqlite3.connect(path, timeout=30)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
@@ -418,6 +417,11 @@ def delete_user(user_id: int, *, actor_id: int | None = None) -> None:
             ).fetchone()["n"]
             if remaining == 0:
                 raise ValueError("Cannot delete the last administrator.")
+        if portfolio_path(uid).exists():
+            from .connectors import forget_portfolio_profiles
+
+            with user_context(uid):
+                forget_portfolio_profiles()
         conn.execute("DELETE FROM sessions WHERE user = ?", (uid,))
         conn.execute("DELETE FROM users WHERE id = ?", (uid,))
 
@@ -497,7 +501,8 @@ def remove_portfolio_data(user_id: int) -> None:
         raise ValueError("The original account's data cannot be removed.")
     path = portfolio_path(uid)
     with _db_lock:
-        for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
+        for candidate in (Path(str(base) + suffix) for base in (path, db.vault_path(path))
+                          for suffix in ("", "-wal", "-shm", "-journal")):
             try:
                 candidate.unlink()
             except FileNotFoundError:

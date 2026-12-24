@@ -2502,7 +2502,7 @@ function mountRevolutVnc(processId) {
   const url = `${proto}//${location.host}/api/banks/revolut/remote/view/${encodeURIComponent(processId)}`;
   const hint = $('#revolutVncHint');
   const vnc = new MiniVnc(canvas, url, (message) => {
-    if (hint) {
+    if (hint && hint.textContent !== message) {
       hint.textContent = message;
       hint.hidden = !message;
     }
@@ -2525,6 +2525,7 @@ class MiniVnc {
     this.bpp = 4;
     this.pf = null;
     this.pointerMask = 0;
+    this.failure = '';
     this.ctx = canvas.getContext('2d');
     this.handlers = [];
   }
@@ -2540,7 +2541,9 @@ class MiniVnc {
       this.process();
     };
     ws.onerror = () => this.onStatus && this.onStatus('Remote browser connection error.');
-    ws.onclose = () => this.onStatus && this.onStatus('Remote browser disconnected.');
+    ws.onclose = () => {
+      if (!this.failure) this.onStatus && this.onStatus('Remote browser disconnected.');
+    };
     this.bindInput();
   }
 
@@ -2637,7 +2640,7 @@ class MiniVnc {
         if (this.buf.length < 24) return;
         this.width = this.readU16(0);
         this.height = this.readU16(2);
-        this.bpp = this.buf[4];
+        const bitsPerPixel = this.buf[4];
         const depth = this.buf[5];
         const bigEndian = this.buf[6] !== 0;
         const trueColor = this.buf[7] !== 0;
@@ -2649,12 +2652,13 @@ class MiniVnc {
         const blueShift = this.buf[16];
         const nameLen = this.readU32(20);
         if (this.buf.length < 24 + nameLen) return;
-        if (!trueColor || this.bpp !== 4) { this.fail('Unsupported remote display pixel format.'); return; }
+        if (!trueColor || bitsPerPixel !== 32) { this.fail('Unsupported remote display pixel format.'); return; }
+        this.bpp = bitsPerPixel / 8;
         this.pf = { depth, bigEndian, redMax, greenMax, blueMax, redShift, greenShift, blueShift };
         this.consume(24 + nameLen);
         this.canvas.width = this.width;
         this.canvas.height = this.height;
-        const encMsg = new Uint8Array(12);
+        const encMsg = new Uint8Array(8);
         const ev = new DataView(encMsg.buffer);
         encMsg[0] = 2;
         ev.setUint16(2, 1);
@@ -2757,7 +2761,8 @@ class MiniVnc {
   }
 
   fail(message) {
-    if (this.onStatus) this.onStatus(message || 'Remote browser error.');
+    this.failure = message || 'Remote browser error.';
+    if (this.onStatus) this.onStatus(this.failure);
     this.close();
   }
 

@@ -7,8 +7,10 @@ used, so it can be started with ``python3 app.py`` on any recent Python.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -200,14 +202,45 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def private_database(path: Path) -> Path:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            Path(str(path) + suffix).chmod(0o600)
+        except FileNotFoundError:
+            pass
+    return path
+
+
+def vault_path(path: Path) -> Path:
+    default = BASE_DIR / "bank-secrets" if DB_PATH.parent == BASE_DIR / "data" else DB_PATH.parent / "bank-secrets"
+    root = Path(os.environ.get("FOLIO_BANK_SECRET_DIR") or default)
+    return root / ("primary.sqlite3" if path == DB_PATH else path.name + ".sqlite3")
+
+
+def attach_vault(conn: sqlite3.Connection) -> None:
+    if any(row[1] == "vault" for row in conn.execute("PRAGMA database_list")):
+        return
+    path = private_database(vault_path(current_path()))
+    conn.execute("ATTACH DATABASE ? AS vault", (str(path),))
+    conn.execute("PRAGMA vault.secure_delete=ON")
+    conn.execute("CREATE TABLE IF NOT EXISTS vault.sessions(ref TEXT PRIMARY KEY, state TEXT NOT NULL)")
+
+
 def connect() -> sqlite3.Connection:
-    path = current_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = private_database(current_path())
     conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA secure_delete=ON")
     return conn
 
 
@@ -243,6 +276,11 @@ def write_transaction() -> Iterator[None]:
 def init() -> None:
     with _write_lock, db() as conn:
         conn.executescript(SCHEMA)
+        for row in conn.execute("SELECT id, auth_json FROM bank_connections WHERE auth_json LIKE '%sessionState%'").fetchall():
+            auth = json.loads(row["auth_json"])
+            if "sessionState" in auth:
+                encoded = _store_auth(conn, auth, {})
+                conn.execute("UPDATE bank_connections SET auth_json=? WHERE id=?", (encoded, row["id"]))
         columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
         }
@@ -706,7 +744,13 @@ def get_batches(limit: int = 20) -> list[dict]:
 
 
 def delete_all_data() -> None:
+    from .connectors import forget_portfolio_profiles
+
+    forget_portfolio_profiles()
     with _write_lock, db() as conn:
+        if vault_path(current_path()).exists():
+            attach_vault(conn)
+            conn.execute("DELETE FROM vault.sessions")
         for table in ("transactions", "prices", "splits", "fx_rates", "instruments", "import_batches", "fundamental_cache", "holding_overrides", "bank_accounts", "bank_connections"):
             conn.execute(f"DELETE FROM {table}")
         conn.execute("DELETE FROM sqlite_sequence")
@@ -718,7 +762,22 @@ def delete_all_data() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _connection_row(row: sqlite3.Row | None) -> dict | None:
+def _store_auth(conn: sqlite3.Connection, auth: dict, previous: dict) -> str:
+    auth = dict(auth)
+    state = auth.pop("sessionState", None)
+    ref = previous.get("session_ref")
+    if state or ref:
+        attach_vault(conn)
+        if state:
+            ref = ref or uuid.uuid4().hex
+            conn.execute("INSERT OR REPLACE INTO vault.sessions VALUES (?, ?)", (ref, state))
+            auth["session_ref"] = ref
+        else:
+            conn.execute("DELETE FROM vault.sessions WHERE ref=?", (ref,))
+    return json.dumps(auth, ensure_ascii=False)
+
+
+def _connection_row(row: sqlite3.Row | None, conn: sqlite3.Connection) -> dict | None:
     if row is None:
         return None
     item = dict(row)
@@ -728,6 +787,12 @@ def _connection_row(row: sqlite3.Row | None) -> dict | None:
         item["auth"] = {}
     if not isinstance(item["auth"], dict):
         item["auth"] = {}
+    ref = item["auth"].pop("session_ref", None)
+    if ref:
+        attach_vault(conn)
+        secret = conn.execute("SELECT state FROM vault.sessions WHERE ref=?", (ref,)).fetchone()
+        if secret:
+            item["auth"]["sessionState"] = secret[0]
     return item
 
 
@@ -742,7 +807,7 @@ def create_connection(provider: str, label: str, status: str = "pending") -> dic
         row = conn.execute(
             "SELECT * FROM bank_connections WHERE id = ?", (cur.lastrowid,)
         ).fetchone()
-    return _connection_row(row) or {}
+        return _connection_row(row, conn) or {}
 
 
 def get_connection(connection_id: int) -> dict | None:
@@ -750,13 +815,13 @@ def get_connection(connection_id: int) -> dict | None:
         row = conn.execute(
             "SELECT * FROM bank_connections WHERE id = ?", (int(connection_id),)
         ).fetchone()
-    return _connection_row(row)
+        return _connection_row(row, conn)
 
 
 def list_connections() -> list[dict]:
     with db() as conn:
         rows = conn.execute("SELECT * FROM bank_connections ORDER BY id ASC").fetchall()
-    return [_connection_row(row) or {} for row in rows]
+        return [_connection_row(row, conn) or {} for row in rows]
 
 
 def update_connection(connection_id: int, **fields: Any) -> dict | None:
@@ -765,9 +830,6 @@ def update_connection(connection_id: int, **fields: Any) -> dict | None:
     }
     sets: list[str] = []
     values: list[Any] = []
-    if "auth" in fields and fields["auth"] is not None:
-        sets.append("auth_json = ?")
-        values.append(json.dumps(fields["auth"], ensure_ascii=False))
     for key, value in fields.items():
         if key in allowed:
             sets.append(f"{key} = ?")
@@ -776,6 +838,12 @@ def update_connection(connection_id: int, **fields: Any) -> dict | None:
     values.append(utcnow())
     values.append(int(connection_id))
     with _write_lock, db() as conn:
+        if fields.get("auth") is not None:
+            previous = conn.execute("SELECT auth_json FROM bank_connections WHERE id=?", (connection_id,)).fetchone()
+            if previous is None:
+                return None
+            sets.insert(0, "auth_json = ?")
+            values.insert(0, _store_auth(conn, fields["auth"], json.loads(previous[0])))
         cur = conn.execute(
             f"UPDATE bank_connections SET {', '.join(sets)} WHERE id = ?", values
         )
@@ -784,7 +852,7 @@ def update_connection(connection_id: int, **fields: Any) -> dict | None:
         row = conn.execute(
             "SELECT * FROM bank_connections WHERE id = ?", (int(connection_id),)
         ).fetchone()
-    return _connection_row(row)
+        return _connection_row(row, conn)
 
 
 def delete_connection(connection_id: int, *, delete_transactions: bool = True) -> bool:
@@ -794,6 +862,9 @@ def delete_connection(connection_id: int, *, delete_transactions: bool = True) -
             "SELECT 1 FROM bank_connections WHERE id = ?", (conn_id,)
         ).fetchone() is not None
         conn.execute("DELETE FROM bank_accounts WHERE connection_id = ?", (conn_id,))
+        previous = conn.execute("SELECT auth_json FROM bank_connections WHERE id=?", (conn_id,)).fetchone()
+        if previous:
+            _store_auth(conn, {}, json.loads(previous[0]))
         if delete_transactions:
             conn.execute("DELETE FROM transactions WHERE connection_id = ?", (conn_id,))
         conn.execute("DELETE FROM bank_connections WHERE id = ?", (conn_id,))

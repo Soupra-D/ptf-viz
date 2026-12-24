@@ -18,10 +18,13 @@ import logging
 import math
 import os
 import re
+import threading
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from . import db, importer, market
@@ -525,29 +528,33 @@ def start_auth(provider: str, payload: dict[str, Any] | None = None) -> dict[str
             "countdown_in_seconds": body.get("countdownInSeconds"),
         }
 
-    # Revolut: the connection id is also the sidecar member id/profile key.
+    # The shared sidecar accepts decimal member IDs; SQLite IDs are per portfolio.
     label = _clip_label(payload.get("label"), "Revolut")
     row = db.create_connection("revolut", label)
     connection_id = int(row["id"])
-    profile_key = f"member-{connection_id}"
+    member_id = str(uuid.uuid4().int)
+    profile_key = f"member-{member_id}"
     viewport = payload.get("viewport") if isinstance(payload.get("viewport"), dict) else {}
     width = int(_as_float(viewport.get("width")) or 412)
     height = int(_as_float(viewport.get("height")) or 860)
+    row = db.update_connection(connection_id, auth={"member_id": member_id}) or row
     try:
         response = _request("revolut", "POST", "/remote/start", {
             "profileKey": profile_key,
             "viewport": {"width": max(320, min(width, 1920)), "height": max(480, min(height, 1200))},
         })
     except Exception:
+        _forget_revolut_remote(row)
         db.delete_connection(connection_id)
         raise
     body = _as_dict(response)
     process_id = str(body.get("processId") or "").strip()
     if not process_id:
+        _forget_revolut_remote(row)
         db.delete_connection(connection_id)
         raise ConnectorError("Revolut sidecar did not return a remote login process.", 502)
     auth = {
-        "profile_key": profile_key,
+        "member_id": member_id,
         "process_id": process_id,
         "remote_status": str(body.get("status") or "WAITING_LOGIN"),
     }
@@ -687,6 +694,9 @@ def poll_connection(connection_id: int) -> dict[str, Any]:
     if row.get("status") != "pending" or not row.get("process_id"):
         return {"connection": public_connection(row)}
     process_id = row["process_id"]
+    member_id = row["auth"].get("member_id")
+    if not member_id:
+        raise ValueError("Disconnect this legacy Revolut connection and reconnect it.")
     try:
         response = _as_dict(_request(
             "revolut", "GET", f"/remote/status/{urllib.parse.quote(process_id, safe='')}",
@@ -697,7 +707,7 @@ def poll_connection(connection_id: int) -> dict[str, Any]:
             db.update_connection(
                 connection_id, status="error", last_error=message,
                 process_id=None, flow=None,
-                auth={"remote_status": "FAILED", "error_code": "AUTH_ATTEMPT_EXPIRED"},
+                auth={"member_id": member_id, "remote_status": "FAILED", "error_code": "AUTH_ATTEMPT_EXPIRED"},
             )
             return {
                 "connection": get_connection_public(connection_id),
@@ -710,14 +720,14 @@ def poll_connection(connection_id: int) -> dict[str, Any]:
     if remote_status == "DONE":
         try:
             snapshot = _as_dict(_request(
-                "revolut", "POST", "/sync", {"memberId": str(connection_id)}, timeout=60,
+                "revolut", "POST", "/sync", {"memberId": member_id}, timeout=60,
             ))
         except ConnectorError as exc:
             if exc.code == "SESSION_EXPIRED":
                 message = "The Revolut login snapshot expired before it could be saved. Start again."
                 db.update_connection(
                     connection_id, status="error", last_error=message,
-                    process_id=None, flow=None, auth={"remote_status": "EXPIRED"},
+                    process_id=None, flow=None, auth={"member_id": member_id, "remote_status": "EXPIRED"},
                 )
                 return {
                     "connection": get_connection_public(connection_id),
@@ -730,7 +740,7 @@ def poll_connection(connection_id: int) -> dict[str, Any]:
         db.update_connection(
             connection_id, status="connected", process_id=None, flow=None,
             last_error=None, last_sync_at=now,
-            auth={"remote_status": "DONE", "accounts_found": count},
+            auth={"member_id": member_id, "remote_status": "DONE", "accounts_found": count},
         )
         return {
             "connection": get_connection_public(connection_id),
@@ -758,20 +768,57 @@ def poll_connection(connection_id: int) -> dict[str, Any]:
     }
 
 
-def _forget_revolut_remote(connection_id: int) -> None:
-    """Best effort: stop any live login and remove the sidecar profile and snapshot."""
-    member_id = str(int(connection_id))
-    try:
-        _request(
-            "revolut", "POST", "/remote/forget",
-            {"profileKey": f"member-{member_id}"}, timeout=10,
-        )
-    except ConnectorError:
-        log.info("Revolut remote forget request failed while removing connection")
-    try:
-        _request("revolut", "DELETE", f"/session/{member_id}", timeout=10)
-    except ConnectorError:
-        log.info("Revolut session cleanup failed while removing connection")
+def _cleanup_directory() -> Path:
+    return db.vault_path(db.DB_PATH).parent / "pending-revolut-deletions"
+
+
+def _finish_cleanup(marker: Path) -> None:
+    member_id = marker.name
+    if not re.fullmatch(r"[1-9][0-9]{0,38}", member_id):
+        raise ValueError("Invalid Revolut deletion record.")
+    _request("revolut", "POST", "/remote/forget", {"profileKey": f"member-{member_id}"}, timeout=10)
+    _request("revolut", "DELETE", f"/session/{member_id}", timeout=10)
+    marker.unlink(missing_ok=True)
+
+
+def retry_profile_deletions(stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            for marker in _cleanup_directory().glob("[0-9]*"):
+                if stop.is_set():
+                    return
+                try:
+                    _finish_cleanup(marker)
+                except (ConnectorError, OSError, ValueError):
+                    log.warning("A Revolut profile deletion remains pending")
+        except (ConnectorError, OSError, ValueError):
+            log.warning("Revolut profile cleanup remains pending; retrying later")
+        stop.wait(60)
+
+
+def _forget_revolut_remote(row: dict) -> None:
+    """Keep the deletion intent across outages and restarts until confirmed."""
+    member_id = row["auth"].get("member_id")
+    if not member_id:
+        # Old local IDs could refer to another user's profile. Only the operator
+        # can attest that the shared profile volume was retired at cutover.
+        if os.environ.get("FOLIO_LEGACY_REVOLUT_RETIRED") != "1":
+            raise ConnectorError("Administrator must retire the legacy Revolut profile volume before deletion.", 409)
+        return
+    if not re.fullmatch(r"[1-9][0-9]{0,38}", member_id):
+        raise ValueError("Invalid Revolut member ID.")
+    directory = _cleanup_directory()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker = directory / member_id
+    marker.touch(mode=0o600)
+    db.update_connection(row["id"], status="deleting", process_id=None)
+    _finish_cleanup(marker)
+
+
+def forget_portfolio_profiles() -> None:
+    for row in db.list_connections():
+        if row["provider"] == "revolut":
+            _forget_revolut_remote(row)
 
 
 def cancel_pending(connection_id: int) -> dict[str, Any]:
@@ -786,7 +833,7 @@ def cancel_pending(connection_id: int) -> dict[str, Any]:
                 )
             except ConnectorError:
                 log.info("Revolut remote cancel request failed; dropping local connection")
-        _forget_revolut_remote(connection_id)
+        _forget_revolut_remote(row)
     db.delete_connection(connection_id)
     return {"ok": True, "id": int(connection_id)}
 
@@ -803,7 +850,7 @@ def disconnect_connection(connection_id: int) -> dict[str, Any]:
                 )
             except ConnectorError:
                 log.info("Revolut remote cancel failed while disconnecting")
-        _forget_revolut_remote(connection_id)
+        _forget_revolut_remote(row)
     db.delete_connection(connection_id)
     return {"ok": True, "id": int(connection_id)}
 
@@ -990,7 +1037,7 @@ def remote_ws_target(process_id: str) -> dict[str, Any]:
         ),
         None,
     )
-    if not row:
+    if not row or not row["auth"].get("member_id"):
         raise ValueError("Remote login session not found.")
     cfg = _provider_config("revolut")
     parsed = urllib.parse.urlparse(cfg["base_url"])

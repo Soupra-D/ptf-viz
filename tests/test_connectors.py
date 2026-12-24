@@ -24,6 +24,35 @@ TR_CSV = """datetime,date,account_type,category,type,asset_class,name,symbol,sha
 
 
 class ConnectorFlowTest(TempDbTestCase):
+    def test_legacy_bank_secret_migration_and_removal(self) -> None:
+        row = db.create_connection("trade_republic", "TR")
+        with db.db() as conn:
+            conn.execute("UPDATE bank_connections SET auth_json=? WHERE id=?",
+                         ('{"sessionState":"legacy-bank-token"}', row["id"]))
+        db.init()
+        self.assertEqual(db.get_connection(row["id"])["auth"]["sessionState"], "legacy-bank-token")
+        with db.db() as conn:
+            self.assertNotIn("legacy-bank-token", conn.execute("SELECT auth_json FROM bank_connections").fetchone()[0])
+        self.assertEqual(db.current_path().stat().st_mode & 0o777, 0o600)
+        self.assertEqual(db.vault_path(db.current_path()).stat().st_mode & 0o777, 0o600)
+        db.delete_connection(row["id"])
+        with db.db() as conn:
+            db.attach_vault(conn)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM vault.sessions").fetchone()[0], 0)
+
+    def test_bulk_erase_retains_profile_until_sidecar_confirms(self) -> None:
+        row = db.create_connection("revolut", "Rev")
+        db.update_connection(row["id"], auth={"member_id": "123"})
+        with mock.patch.object(connectors, "_request", side_effect=connectors.ConnectorError("offline")):
+            with self.assertRaises(connectors.ConnectorError):
+                db.delete_all_data()
+        self.assertTrue((connectors._cleanup_directory() / "123").exists())
+        self.assertIsNotNone(db.get_connection(row["id"]))
+        with mock.patch.object(connectors, "_request", return_value={"cleared": True}):
+            db.delete_all_data()
+        self.assertFalse((connectors._cleanup_directory() / "123").exists())
+        self.assertIsNone(db.get_connection(row["id"]))
+
     def test_credit_agricole_keypad_login_and_sync(self) -> None:
         calls: list[tuple[str, str, object]] = []
 
@@ -126,12 +155,12 @@ class ConnectorFlowTest(TempDbTestCase):
     def test_revolut_remote_login_and_parent_balance_dedup(self) -> None:
         def sidecar(provider, method, path, payload=None, *, raw=False, timeout=30):
             if path == "/remote/start":
-                self.assertEqual(payload["profileKey"], "member-1")
+                self.assertRegex(payload["profileKey"], r"^member-[1-9][0-9]+$")
                 return {"processId": "remote-process", "status": "WAITING_LOGIN"}
             if path == "/remote/status/remote-process":
                 return {"status": "DONE"}
             if path == "/sync":
-                self.assertEqual(payload, {"memberId": "1"})
+                self.assertEqual(payload, {"memberId": member_id})
                 return {
                     "accounts": [
                         {"externalId": "wallet-1", "name": "Revolut", "type": "CHECKING",
@@ -152,7 +181,13 @@ class ConnectorFlowTest(TempDbTestCase):
         with mock.patch.object(connectors, "_request", side_effect=sidecar):
             started = connectors.start_auth("revolut", {"label": "Rev"})
             cid = started["connection"]["id"]
-            self.assertEqual(started["profile_key"], f"member-{cid}")
+            member_id = db.get_connection(cid)["auth"]["member_id"]
+            self.assertEqual(started["profile_key"], f"member-{member_id}")
+            with db.using_path(db.current_path().with_name("second-user.db")):
+                db.init()
+                other = connectors.start_auth("revolut", {})
+                self.assertEqual(other["connection"]["id"], cid)
+                self.assertNotEqual(other["profile_key"], started["profile_key"])
             self.assertEqual(connectors.remote_ws_target("remote-process")["path"], "/remote/view/remote-process")
             polled = connectors.poll_connection(cid)
             self.assertTrue(polled["completed"])
@@ -273,8 +308,9 @@ class ConnectorFlowTest(TempDbTestCase):
         self.assertTrue(result["ok"])
         self.assertIsNone(db.get_connection(cid))
         self.assertIn(("POST", "/remote/cancel/remote-1", None), calls)
-        self.assertIn(("POST", "/remote/forget", {"profileKey": f"member-{cid}"}), calls)
-        self.assertIn(("DELETE", f"/session/{cid}", None), calls)
+        profile_key = started["profile_key"]
+        self.assertIn(("POST", "/remote/forget", {"profileKey": profile_key}), calls)
+        self.assertIn(("DELETE", "/session/" + profile_key.removeprefix("member-"), None), calls)
 
     def test_revolut_poll_missing_attempt_marks_connection_error(self) -> None:
         with mock.patch.object(

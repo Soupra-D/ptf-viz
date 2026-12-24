@@ -63,7 +63,7 @@ copy of Chart.js. There are no external Python dependencies to install.
   basis, performance history and benchmark comparison are recalculated from
   the full dated ledger.
 - **Accounts, sessions and user management** — first-run administrator setup,
-  password login/logout, HttpOnly server-side sessions, three-attempt account
+  password login/logout, HttpOnly server-side sessions, five-attempt account
   lockout, per-user portfolio databases, and an account page for changing
   passwords and administering users (create, unlock, disable/enable, reset
   password, delete).
@@ -111,7 +111,7 @@ a user's data (or use **Delete all data** in Settings) to start over.
   `/api/auth/setup` and `/api/auth/logout` requires a valid session, and
   unauthenticated page requests redirect to `/login.html`.
 - **Passwords and lockout.** Passwords are hashed with `scrypt` and a random
-  per-user salt. Three failed logins lock the account and revoke its sessions
+  per-user salt. Five failed logins lock the account and revoke its sessions
   until an administrator clicks **Unlock**. Changing or resetting a password
   revokes sessions for that account. The new password must differ from the
   current one when changing it yourself.

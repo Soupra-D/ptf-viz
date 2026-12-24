@@ -165,8 +165,10 @@ class AuthModuleTest(TempDbTestCase):
 
         alice = auth.create("alice", USER_PASSWORD)
         self.assertFalse(alice["is_admin"])
-        for _ in range(3):
+        for _ in range(4):
             self.assertIsNone(auth.login("alice", "wrong-password-123"))
+        self.assertFalse(auth.get_user(alice["id"])["locked"])
+        self.assertIsNone(auth.login("alice", "wrong-password-123"))
         self.assertIsNone(auth.login("alice", USER_PASSWORD))
         self.assertTrue(auth.get_user(alice["id"])["locked"])
         auth.unlock_user(alice["id"])
@@ -386,7 +388,7 @@ class AuthApiTest(TempDbTestCase):
         alice = self.create_user(admin, "alice")
         alice_client = self.client()
 
-        for _ in range(3):
+        for _ in range(5):
             status, data, _ = self.login(alice_client, "alice", "wrong-long-password")
             self.assertEqual(status, 401)
             self.assertIn("Invalid username or password", data["error"])

@@ -3,7 +3,10 @@ FROM python:3.11-slim
 WORKDIR /app
 
 # Copy project files
-COPY . /app/
+COPY app.py /app/
+COPY portfolio/ /app/portfolio/
+COPY static/ /app/static/
+COPY demo/sample_transactions.csv /app/demo/sample_transactions.csv
 
 # Expose port
 EXPOSE 8000

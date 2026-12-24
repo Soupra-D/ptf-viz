@@ -1,0 +1,12 @@
+**
+!app.py
+!portfolio/
+!portfolio/*.py
+!static/
+!static/**
+!demo/
+!demo/sample_transactions.csv
+.env
+**/.env*
+**/*.db
+**/*.sqlite*

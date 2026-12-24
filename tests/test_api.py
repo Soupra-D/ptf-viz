@@ -11,7 +11,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, timedelta
-from http.server import ThreadingHTTPServer
 from unittest import mock
 
 try:
@@ -73,7 +72,7 @@ class ApiTest(TempDbTestCase):
         ]
         for patch in self._patches:
             patch.start()
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), app_module.FolioHandler)
+        self.server = app_module.FolioServer(("127.0.0.1", 0), app_module.FolioHandler)
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
@@ -308,10 +307,14 @@ class ApiTest(TempDbTestCase):
         status, data, _ = self.call("POST", "/api/instruments/NOPE", {"yahoo_symbol": "AAPL"})
         self.assertEqual(status, 400)
 
-        # Malformed JSON bodies produce a clean 400.
+        # Protected routes reject anonymous requests before parsing their bodies.
         status, data = self.call_raw_body("POST", "/api/import", b"{not json")
+        self.assertEqual(status, 401)
+        status, data = self.call_raw_body("POST", "/api/auth/login", b"{not json")
         self.assertEqual(status, 400)
         self.assertIn("Invalid JSON", data["error"])
+        status, _ = self.call_raw_body("POST", "/api/auth/login", b" " * 8193)
+        self.assertEqual(status, 413)
 
     def test_import_preview_dedup_and_transactions_queries(self) -> None:
         text = make_csv(sample_rows())
